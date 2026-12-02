@@ -1,0 +1,29 @@
+name: supabase_remote_config
+description: >-
+  Remote Config and feature flags for Flutter on Supabase: in-code defaults,
+  typed getters and the last activated values cached offline.
+version: 0.1.0-dev
+repository: https://github.com/Franklyn-R-Silva/supabase_remote_config
+issue_tracker: https://github.com/Franklyn-R-Silva/supabase_remote_config/issues
+topics:
+  - supabase
+  - remote-config
+  - feature-flags
+
+environment:
+  sdk: ^3.9.0
+  flutter: ">=3.35.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.3.0
+  # The pure Dart client: supabase_flutter apps pass Supabase.instance.client,
+  # which is this package's SupabaseClient.
+  supabase: ^2.0.0
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+  http: ^1.0.0
