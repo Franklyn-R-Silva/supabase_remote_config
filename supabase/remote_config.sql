@@ -1,13 +1,16 @@
 -- supabase_remote_config: the database side.
 --
 -- Run this whole file in the SQL editor or as a migration. It is re-runnable:
--- running it again changes nothing that is already right.
+-- running it again changes nothing that is already right. It runs in one
+-- transaction: a failure leaves nothing half-installed, and no one can use
+-- the new tables before they are locked down.
 --
 -- Parameters, conditions and conditional values live in the three tables
 -- below, edited in Supabase Studio. anon and authenticated cannot read or
 -- write them: the app calls remote_config_fetch(context), which evaluates the
 -- conditions here and returns only the resolved values, so targeting rules
--- never reach the device.
+-- never reach the device. service_role (server code with the secret key) can
+-- read and write them, and fetch.
 --
 -- How to use:
 --   insert into remote_config_parameters (key, value_type, default_value, description)
@@ -30,6 +33,8 @@
 -- Anything else is false: a rule this version does not know never matches.
 -- So is a rule inside more than 32 nested all/any: an over-deep rule makes
 -- only its own condition false, instead of failing the whole fetch.
+
+begin;
 
 -- =============================================================================
 -- Tables
@@ -77,6 +82,10 @@ alter table public.remote_config_conditional_values enable row level security;
 revoke all on table public.remote_config_parameters from public, anon, authenticated;
 revoke all on table public.remote_config_conditions from public, anon, authenticated;
 revoke all on table public.remote_config_conditional_values from public, anon, authenticated;
+-- Newer Supabase projects grant nothing on new tables by default.
+grant select, insert, update, delete
+  on table public.remote_config_parameters, public.remote_config_conditions, public.remote_config_conditional_values
+  to service_role;
 
 -- =============================================================================
 -- Rules
@@ -167,4 +176,8 @@ $$;
 revoke all on function public.remote_config_rule_matches(jsonb, jsonb, integer) from public, anon, authenticated;
 revoke all on function public.remote_config_fetch(jsonb) from public, anon, authenticated;
 
-grant execute on function public.remote_config_fetch(jsonb) to anon, authenticated;
+-- service_role by name too: without default grants, the revoke from public
+-- takes away its only one.
+grant execute on function public.remote_config_fetch(jsonb) to anon, authenticated, service_role;
+
+commit;

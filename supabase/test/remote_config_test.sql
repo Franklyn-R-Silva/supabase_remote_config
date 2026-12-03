@@ -1,22 +1,31 @@
 -- Tests for supabase/remote_config.sql on a plain Postgres. Run it with
--- tool/test_sql.sh. The first part stands in for what a Supabase project
--- already has; it is not part of what users install.
+-- tool/test_sql.sh, which runs it twice, each time in a new database: with
+-- default_grants on, then off. The first part stands in for what a Supabase
+-- project already has; it is not part of what users install.
 
 set client_min_messages = warning;
+\echo '== default grants:' :default_grants
 
 -- =============================================================================
 -- Supabase stand-ins
 -- =============================================================================
 
+-- Roles belong to the cluster: the second pass finds them already there.
+select not exists (select from pg_roles where rolname = 'anon') as create_roles \gset
+\if :create_roles
 create role anon nologin;
 create role authenticated nologin;
 create role service_role nologin bypassrls;
+\endif
 
--- What a Supabase project grants on new objects in public, so the script's
--- revokes are really exercised.
+-- What an older Supabase project grants on new objects in public, so the
+-- script's revokes are really exercised. New projects grant nothing, so the
+-- pass without them exercises the script's own grants.
+\if :default_grants
 alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
 alter default privileges in schema public grant all on functions to anon, authenticated, service_role;
 alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
+\endif
 
 -- =============================================================================
 -- Helpers
@@ -274,6 +283,26 @@ begin
            format('%s fetches the resolved values', v_role);
     perform test.act_as('postgres');
   end loop;
+end
+$$;
+
+\echo '== service_role reads and writes the tables, and fetches'
+do $$
+begin
+  perform test.act_as('service_role');
+  perform from public.remote_config_parameters, public.remote_config_conditions, public.remote_config_conditional_values;
+  insert into public.remote_config_parameters (key, value_type, default_value) values ('server', 'string', '"a"');
+  insert into public.remote_config_conditions (name, priority, rule) values ('server', 99, '{"all": []}');
+  insert into public.remote_config_conditional_values (parameter_key, condition_name, value_type, value)
+    values ('server', 'server', 'string', '"b"');
+  update public.remote_config_parameters set description = 'Server' where key = 'server';
+  update public.remote_config_conditions set priority = 98 where name = 'server';
+  update public.remote_config_conditional_values set value = '"c"' where condition_name = 'server';
+  assert public.remote_config_fetch() -> 'values' ->> 'server' = 'c', 'service_role fetches';
+  delete from public.remote_config_conditional_values where condition_name = 'server';
+  delete from public.remote_config_conditions where name = 'server';
+  delete from public.remote_config_parameters where key = 'server';
+  perform test.act_as('postgres');
 end
 $$;
 

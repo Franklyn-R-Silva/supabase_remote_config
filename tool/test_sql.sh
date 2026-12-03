@@ -21,5 +21,10 @@ for _ in $(seq 60); do
   sleep 1
 done
 
-docker exec "$name" psql -X -q -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 \
-  -f /work/test/remote_config_test.sql
+# Each pass in a new database: with the default grants of older Supabase
+# projects, then without, like new projects.
+for grants in on off; do
+  docker exec "$name" createdb -h 127.0.0.1 -U postgres "grants_$grants"
+  docker exec "$name" psql -X -q -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 \
+    -v default_grants="$grants" -d "grants_$grants" -f /work/test/remote_config_test.sql
+done
