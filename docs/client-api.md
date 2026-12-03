@@ -144,6 +144,8 @@ whatever `minimumFetchInterval` says, when:
 - A config table changes. The database sends an empty "changed" signal, and
   the client waits a random 1 to 5 seconds.
 - The app is shown again after being hidden.
+- The channel joins again after the connection dropped, since a signal sent
+  meanwhile never arrived.
 - A time condition starts or ends. That changes the values with no table
   change, so there is no signal: `remote_config_fetch` also returns
   `next_change_at`, the nearest `after` or `before` still to come (UTC, or

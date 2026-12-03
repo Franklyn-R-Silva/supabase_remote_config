@@ -706,11 +706,15 @@ void main() {
     // what the client wrote to it.
     final sent = <String>[];
     var sockets = 0;
+    _FakeSocket? lastSocket;
     setUp(() {
       sent.clear();
       sockets = 0;
+      lastSocket = null;
     });
-    SupabaseClient newLiveClient() {
+    // With [answer], the socket replies "ok" to everything, like a server
+    // that lets the client join.
+    SupabaseClient newLiveClient({bool answer = false}) {
       final live = SupabaseClient(
         'https://project.supabase.co',
         'anon-key',
@@ -718,7 +722,7 @@ void main() {
         realtimeClientOptions: RealtimeClientOptions(
           transport: (url, headers) {
             sockets++;
-            return _FakeSocket(sent);
+            return lastSocket = _FakeSocket(sent, answer: answer);
           },
         ),
       );
@@ -732,9 +736,13 @@ void main() {
       Map<String, Object?> first,
       Map<String, Object?> next, {
       Duration interval = const Duration(hours: 1),
+      bool answer = false,
     }) async {
       respond = () => values(first);
-      final config = await init(on: newLiveClient(), interval: interval);
+      final config = await init(
+        on: newLiveClient(answer: answer),
+        interval: interval,
+      );
       await config.fetchAndActivate();
       requests.clear();
       respond = () => values(next);
@@ -808,6 +816,32 @@ void main() {
 
       expect(await config.activate(), isTrue);
       expect(config.getString('changed'), 'new');
+    });
+
+    test('joining again after the channel failed fetches, the first join '
+        'does not', () async {
+      final config = await primed({'s': 'old'}, {'s': 'new'}, answer: true);
+      final updates = <Set<String>>[];
+
+      fakeAsync((async) {
+        final sub = config.onConfigUpdated.listen(updates.add);
+        async.elapse(const Duration(seconds: 10));
+        expect(sockets, 1);
+        expect(requests, isEmpty, reason: 'the first join is not a rejoin');
+
+        lastSocket!.failChannel();
+        async.elapse(const Duration(seconds: 20));
+        expect(
+          sent.where((m) => m.contains('phx_join')),
+          hasLength(2),
+          reason: 'the channel joined again',
+        );
+        expect(requests, hasLength(1), reason: 'a signal may have been lost');
+        expect(updates, [
+          {'s'},
+        ]);
+        sub.cancel();
+      });
     });
 
     test('signals during the wait share one fetch', () async {
@@ -1094,13 +1128,41 @@ class _FailingStore extends InMemorySharedPreferencesStore {
       Future.error(PlatformException(code: 'QuotaExceededError'));
 }
 
-/// A WebSocket that is open from the start, never receives anything and
-/// keeps what is written to it in [sent].
+/// A WebSocket that is open from the start and keeps what is written to it
+/// in [sent]. It receives nothing, or with [answer] an "ok" reply to every
+/// message.
 class _FakeSocket implements WebSocketChannel {
-  _FakeSocket(this.sent);
+  _FakeSocket(this.sent, {this.answer = false});
 
   final List<String> sent;
+  final bool answer;
   final _incoming = StreamController<Object?>();
+
+  List<Object?>? _lastJoin;
+
+  /// Fails the last channel joined, as the server does when it drops it.
+  void failChannel() {
+    final [joinRef, _, topic, _, _] = _lastJoin!;
+    _incoming.add(jsonEncode([joinRef, null, topic, 'phx_error', {}]));
+  }
+
+  void _written(String message) {
+    sent.add(message);
+    if (!answer) return;
+    // Realtime protocol 2.0.0: [join_ref, ref, topic, event, payload].
+    final frame = jsonDecode(message) as List;
+    final [joinRef, ref, topic, event, _] = frame;
+    if (event == 'phx_join') _lastJoin = frame;
+    _incoming.add(
+      jsonEncode([
+        joinRef,
+        ref,
+        topic,
+        'phx_reply',
+        {'status': 'ok', 'response': <String, Object?>{}},
+      ]),
+    );
+  }
 
   @override
   String? get protocol => null;
@@ -1118,7 +1180,7 @@ class _FakeSocket implements WebSocketChannel {
   Stream<Object?> get stream => _incoming.stream;
 
   @override
-  late final WebSocketSink sink = _FakeSink(sent);
+  late final WebSocketSink sink = _FakeSink(_written);
 
   // The rest of StreamChannel, which the client does not use.
   @override
@@ -1126,12 +1188,12 @@ class _FakeSocket implements WebSocketChannel {
 }
 
 class _FakeSink implements WebSocketSink {
-  _FakeSink(this.sent);
+  _FakeSink(this.written);
 
-  final List<String> sent;
+  final void Function(String) written;
 
   @override
-  void add(Object? data) => sent.add(data as String);
+  void add(Object? data) => written(data as String);
 
   @override
   void addError(Object error, [StackTrace? stackTrace]) {}
