@@ -26,7 +26,7 @@ each transaction that changes a config table, so statements run between
 
 ```sql
 select remote_config_fetch('{"platform": "ios"}');
--- {"values": {...}, "version": 3, "next_change_at": null}
+-- {"values": {...}, "version": 3, "experiments": [], "next_change_at": null}
 ```
 
 An update that changes nothing is not a version, and a change the database
@@ -92,7 +92,8 @@ update remote_config_settings set history_keep = 500;
 
 Lowering it prunes nothing by itself. Run `select remote_config_prune_history();`
 to apply it now: it returns how many history rows it deleted. It is
-`service_role` only too. `history_keep` is the only thing in
+`service_role` only too. `history_keep` and `exposures_keep_days` (see
+[Experiments](experiments.md#clean-up)) are the only things in
 `remote_config_settings` that `service_role` can change, so server code
 cannot edit the version or the history by hand.
 
