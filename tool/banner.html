@@ -1,0 +1,108 @@
+<!doctype html>
+<!-- Source of screenshots/banner.png (the README header), in the style of tidy_imports. Re-render with:
+  google-chrome --headless=new --hide-scrollbars --window-size=1280,360 --force-device-scale-factor=2 --default-background-color=00000000 --virtual-time-budget=8000 --screenshot=screenshots/banner.png tool/banner.html -->
+<html>
+<head>
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700;800&family=Inter:wght@500;600&display=block" rel="stylesheet">
+<style>
+  html, body { margin: 0; width: 1280px; height: 360px; background: transparent; overflow: hidden; }
+  .card {
+    position: absolute; inset: 6px; border-radius: 28px; overflow: hidden;
+    background:
+      radial-gradient(520px 300px at 8% 0%, rgba(167,139,250,.22), transparent 70%),
+      radial-gradient(560px 320px at 96% 100%, rgba(45,212,191,.20), transparent 70%),
+      radial-gradient(rgba(148,163,184,.10) 1.2px, transparent 1.3px) 0 0 / 22px 22px,
+      #0A0F1E;
+    box-shadow: inset 0 0 0 1px rgba(148,163,184,.16);
+  }
+  .bar { position: absolute; height: 11px; border-radius: 6px; display: flex; gap: 5px; }
+  .bar i { display: block; height: 100%; border-radius: 6px; }
+  .bar i:first-child { width: 34px; background: rgba(226,232,240,.38); }
+  .bar i:last-child { flex: 1; }
+  .str i:last-child  { background: #38BDF8; }
+  .num i:last-child  { background: #2DD4BF; }
+  .bool i:last-child { background: #A78BFA; }
+  .json i:last-child { background: #F472B6; }
+  .label { position: absolute; font: 500 13px 'JetBrains Mono', monospace; color: #64748B; letter-spacing: .2px; }
+  .chip {
+    position: absolute; font: 700 10px/16px 'JetBrains Mono', monospace; color: #0A0F1E; background: #E2E8F0;
+    border-radius: 5px; padding: 0 5px; opacity: .8;
+  }
+  .device {
+    position: absolute; left: 1052px; width: 178px; height: 80px; border-radius: 14px;
+    background: rgba(15,23,42,.72); box-shadow: inset 0 0 0 1px rgba(148,163,184,.22);
+  }
+  .device .label { left: 14px; top: 10px; color: #94A3B8; }
+  .device .bar { left: 14px; }
+  .center { position: absolute; left: 252px; width: 776px; top: 0; bottom: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  .pill {
+    font: 500 17px 'JetBrains Mono', monospace; color: #CBD5E1; padding: 8px 16px; border-radius: 999px;
+    background: rgba(15,23,42,.7); box-shadow: inset 0 0 0 1px rgba(148,163,184,.22); margin-bottom: 18px;
+  }
+  .pill b { color: #2DD4BF; font-weight: 700; }
+  .word { font: 800 56px/1 'JetBrains Mono', monospace; letter-spacing: -2px; color: #F8FAFC; white-space: nowrap; }
+  .word .u { color: #2DD4BF; text-shadow: 0 0 18px rgba(45,212,191,.85); }
+  .word .g { background: linear-gradient(90deg, #7DD3FC 0%, #A78BFA 55%, #F0ABFC 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .tag { margin-top: 20px; font: 500 22px 'Inter', sans-serif; color: #94A3B8; white-space: nowrap; letter-spacing: .1px; }
+  .tag em { font-style: normal; color: #E2E8F0; }
+  .flow { position: absolute; inset: 0; }
+</style>
+</head>
+<body>
+<div class="card">
+  <svg class="flow" width="1268" height="348" viewBox="0 0 1268 348">
+    <defs>
+      <linearGradient id="fl" x1="0" x2="1"><stop offset="0" stop-color="#A78BFA" stop-opacity="0"/><stop offset="1" stop-color="#A78BFA" stop-opacity=".55"/></linearGradient>
+      <linearGradient id="fr" x1="0" x2="1"><stop offset="0" stop-color="#2DD4BF" stop-opacity=".55"/><stop offset="1" stop-color="#2DD4BF" stop-opacity="0"/></linearGradient>
+    </defs>
+    <path d="M222 96 C 250 110, 256 150, 280 166" stroke="url(#fl)" stroke-width="2" fill="none" stroke-dasharray="2 7" stroke-linecap="round"/>
+    <path d="M222 250 C 250 236, 256 196, 280 182" stroke="url(#fl)" stroke-width="2" fill="none" stroke-dasharray="2 7" stroke-linecap="round"/>
+    <path d="M990 166 C 1012 150, 1020 80, 1044 70" stroke="url(#fr)" stroke-width="2" fill="none" stroke-dasharray="2 7" stroke-linecap="round"/>
+    <path d="M990 174 L 1044 174" stroke="url(#fr)" stroke-width="2" fill="none" stroke-dasharray="2 7" stroke-linecap="round"/>
+    <path d="M990 182 C 1012 196, 1020 268, 1044 278" stroke="url(#fr)" stroke-width="2" fill="none" stroke-dasharray="2 7" stroke-linecap="round"/>
+  </svg>
+
+  <!-- Postgres: parameters, conditions in priority order, conditional values -->
+  <div class="label" style="left:40px; top:30px">// parameters</div>
+  <div class="bar str"  style="left:40px; top:54px;  width:150px"><i></i><i></i></div>
+  <div class="bar num"  style="left:40px; top:72px;  width:112px"><i></i><i></i></div>
+  <div class="bar bool" style="left:40px; top:90px;  width:96px"><i></i><i></i></div>
+  <div class="bar json" style="left:40px; top:108px; width:176px"><i></i><i></i></div>
+  <div class="label" style="left:40px; top:136px">// conditions</div>
+  <div class="chip" style="left:40px; top:158px">30</div>
+  <div class="bar bool" style="left:74px; top:161px; width:118px"><i></i><i></i></div>
+  <div class="chip" style="left:40px; top:180px">20</div>
+  <div class="bar str"  style="left:74px; top:183px; width:140px"><i></i><i></i></div>
+  <div class="chip" style="left:40px; top:202px">10</div>
+  <div class="bar num"  style="left:74px; top:205px; width:92px"><i></i><i></i></div>
+  <div class="label" style="left:40px; top:232px">// values</div>
+  <div class="bar str"  style="left:40px; top:256px; width:132px"><i></i><i></i></div>
+  <div class="bar bool" style="left:40px; top:274px; width:104px"><i></i><i></i></div>
+  <div class="bar json" style="left:40px; top:292px; width:160px"><i></i><i></i></div>
+
+  <div class="center">
+    <div class="pill"><b>$</b> flutter pub add supabase_remote_config</div>
+    <div class="word">supabase<span class="u">_</span><span class="g">remote_config</span></div>
+    <div class="tag">Feature flags, <em>resolved</em> in your own <em>Supabase</em> Postgres.</div>
+  </div>
+
+  <!-- devices: each gets only its own resolved values -->
+  <div class="device" style="top:30px">
+    <div class="label">android</div>
+    <div class="bar str"  style="top:38px; width:132px"><i></i><i></i></div>
+    <div class="bar bool" style="top:56px; width:96px"><i></i><i></i></div>
+  </div>
+  <div class="device" style="top:134px">
+    <div class="label">ios</div>
+    <div class="bar str"  style="top:38px; width:150px"><i></i><i></i></div>
+    <div class="bar num"  style="top:56px; width:84px"><i></i><i></i></div>
+  </div>
+  <div class="device" style="top:238px">
+    <div class="label">web</div>
+    <div class="bar json" style="top:38px; width:120px"><i></i><i></i></div>
+    <div class="bar bool" style="top:56px; width:104px"><i></i><i></i></div>
+  </div>
+</div>
+</body>
+</html>

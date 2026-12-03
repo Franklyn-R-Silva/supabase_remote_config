@@ -20,6 +20,11 @@ pubspec.lock
 # OS
 .DS_Store
 
+# The reference lives on GitHub, where the README links to it.
+docs/
+# The README header loads from GitHub, and no screenshots: entry lists it.
+screenshots/banner.png
+
 # An index of the GitHub docs for AI assistants; the package already ships the
 # README it points to.
 llms.txt
