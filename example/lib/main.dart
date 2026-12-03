@@ -9,9 +9,7 @@ const supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
 
 Future<void> main() async {
-  // RemoteConfig reads the disk cache and the device locale.
-  WidgetsFlutterBinding.ensureInitialized();
-
+  // initialize also sets up the Flutter binding, so it can run before runApp.
   final config = await RemoteConfig.initialize(
     SupabaseClient(supabaseUrl, supabaseAnonKey),
     appVersion: '1.0.0', // from package_info_plus or your build config

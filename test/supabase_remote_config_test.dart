@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -5,7 +6,9 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:supabase/supabase.dart';
 import 'package:supabase_remote_config/supabase_remote_config.dart';
 
@@ -14,23 +17,33 @@ void main() {
   binding.platformDispatcher.localeTestValue = const Locale('pt', 'BR');
 
   final requests = <http.Request>[];
-  late http.Response Function() respond;
-  final client = SupabaseClient(
-    'https://project.supabase.co',
-    'anon-key',
-    httpClient: MockClient((request) async {
-      requests.add(request);
-      final response = respond();
-      // postgrest reads response.request, which a bare Response lacks.
-      return http.Response(
-        response.body,
-        response.statusCode,
-        headers: response.headers,
-        request: request,
-      );
-    }),
-  );
+  late FutureOr<http.Response> Function() respond;
+  final httpClient = MockClient((request) async {
+    requests.add(request);
+    final response = await respond();
+    // postgrest reads response.request, which a bare Response lacks.
+    return http.Response(
+      response.body,
+      response.statusCode,
+      headers: response.headers,
+      request: request,
+    );
+  });
+  SupabaseClient newClient([String url = 'https://project.supabase.co']) =>
+      SupabaseClient(url, 'anon-key', httpClient: httpClient);
+  final client = newClient();
   tearDownAll(client.dispose);
+
+  // Signs [id] in without the network: a token with no expiry is never
+  // refreshed.
+  Future<void> signIn(SupabaseClient client, String id) =>
+      client.auth.recoverSession(
+        jsonEncode({
+          'access_token': 'token-$id',
+          'token_type': 'bearer',
+          'user': {'id': id, 'aud': 'authenticated'},
+        }),
+      );
 
   http.Response json(Object? body, [int status = 200]) => http.Response(
     jsonEncode(body),
@@ -38,14 +51,20 @@ void main() {
     headers: {'content-type': 'application/json'},
   );
 
+  // A remote_config_fetch response.
+  http.Response values(Map<String, Object?> values) => json({'values': values});
+
   Future<RemoteConfig> init({
     Map<String, Object?> defaults = const {},
     Duration interval = Duration.zero,
+    Duration timeout = const Duration(seconds: 60),
+    SupabaseClient? on,
   }) => RemoteConfig.initialize(
-    client,
+    on ?? client,
     appVersion: '1.2.3',
     defaults: defaults,
     minimumFetchInterval: interval,
+    fetchTimeout: timeout,
   );
 
   setUp(() {
@@ -57,7 +76,7 @@ void main() {
   test(
     'calls remote_config_fetch with platform, app version and locale',
     () async {
-      respond = () => json({});
+      respond = () => values({});
       final config = await init();
 
       await config.fetch();
@@ -87,7 +106,7 @@ void main() {
 
   group('getters', () {
     test('return the remote value when its type fits', () async {
-      respond = () => json({
+      respond = () => values({
         'b': true,
         'i': 7,
         'd': 2.5,
@@ -104,12 +123,12 @@ void main() {
       expect(config.getDouble('d'), 2.5);
       expect(config.getString('s'), 'remote');
       expect(config.getJson('j'), {'a': 1});
-      expect(config.getSource('s'), ValueSource.remote);
+      expect(config.getSource('s'), RemoteConfigSource.remote);
     });
 
     test('fall back to the default when the remote type is wrong', () async {
       respond = () =>
-          json({'b': 'yes', 'i': 2.5, 'd': '2.5', 's': 3, 'j': 'x'});
+          values({'b': 'yes', 'i': 2.5, 'd': '2.5', 's': 3, 'j': 'x'});
       final config = await init(
         defaults: {
           'b': true,
@@ -138,12 +157,56 @@ void main() {
         expect(config.getDouble('missing'), 0.0);
         expect(config.getString('s'), '');
         expect(config.getJson('missing'), isNull);
-        expect(config.getSource('s'), ValueSource.defaults);
+        expect(config.getSource('s'), RemoteConfigSource.defaults);
+        expect(config.getSource('missing'), RemoteConfigSource.none);
       },
     );
 
+    test('hand out values the caller cannot change', () async {
+      final defaults = {
+        's': 'default',
+        'list': [1],
+      };
+      respond = () => values({
+        'j': {'a': 1},
+      });
+      final config = await init(defaults: defaults);
+      await config.fetchAndActivate();
+
+      expect(
+        () => (config.getJson('j')! as Map)['a'] = 2,
+        throwsUnsupportedError,
+      );
+      expect(
+        () => (config.getJson('list')! as List).add(2),
+        throwsUnsupportedError,
+      );
+      defaults['s'] = 'changed later';
+      expect(config.getString('s'), 'default');
+
+      final restarted = await init();
+      expect(
+        () => (restarted.getJson('j')! as Map)['a'] = 2,
+        throwsUnsupportedError,
+        reason: 'values read from the cache too',
+      );
+    });
+
+    test('getInt falls back past 2^53, where web and native differ', () async {
+      respond = () => http.Response(
+        '{"values": {"big": 100000000000000000000, "neg": -9007199254740993}}',
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+      final config = await init(defaults: {'big': 1, 'neg': 2});
+      await config.fetchAndActivate();
+
+      expect(config.getInt('big'), 1);
+      expect(config.getInt('neg'), 2);
+    });
+
     test('convert between whole numbers and doubles', () async {
-      respond = () => json({'whole': 10.0, 'int': 3});
+      respond = () => values({'whole': 10.0, 'int': 3});
       final config = await init();
       await config.fetchAndActivate();
 
@@ -152,13 +215,26 @@ void main() {
     });
   });
 
+  test('reads the parameters from values and ignores other keys', () async {
+    respond = () => json({
+      'values': {'s': 'remote'},
+      'next_change_at': '2030-01-01T00:00:00Z',
+    });
+    final config = await init();
+    await config.fetchAndActivate();
+
+    expect(config.getString('s'), 'remote');
+    expect(config.getString('next_change_at'), '');
+    expect(config.getSource('next_change_at'), RemoteConfigSource.none);
+  });
+
   test('fetch does not change the active values until activate', () async {
-    respond = () => json({'s': 'remote'});
+    respond = () => values({'s': 'remote'});
     final config = await init(defaults: {'s': 'default'});
 
     await config.fetch();
     expect(config.getString('s'), 'default');
-    expect(config.getSource('s'), ValueSource.defaults);
+    expect(config.getSource('s'), RemoteConfigSource.defaults);
 
     expect(await config.activate(), isTrue);
     expect(config.getString('s'), 'remote');
@@ -172,15 +248,47 @@ void main() {
 
     respond = () => throw http.ClientException('offline');
     await expectLater(config.fetch(), throwsA(isA<http.ClientException>()));
-    respond = () => json({});
+    respond = () => values({});
     await config.fetch();
     await config.fetch();
 
     expect(requests, hasLength(2), reason: 'a failed fetch does not count');
   });
 
+  test('overlapping fetches share one request', () async {
+    final reply = Completer<http.Response>();
+    respond = () => reply.future;
+    final config = await init();
+
+    final first = config.fetch();
+    final second = config.fetch();
+    reply.complete(values({'s': 'remote'}));
+    await Future.wait([first, second]);
+
+    expect(requests, hasLength(1));
+  });
+
+  test('a fetch slower than fetchTimeout throws and keeps nothing', () async {
+    final reply = Completer<http.Response>();
+    respond = () => reply.future;
+    final config = await init(
+      defaults: {'s': 'default'},
+      timeout: const Duration(milliseconds: 10),
+    );
+
+    await expectLater(
+      config.fetchAndActivate(),
+      throwsA(isA<TimeoutException>()),
+    );
+    reply.complete(values({'s': 'late'}));
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+
+    expect(await config.activate(), isFalse);
+    expect(config.getString('s'), 'default');
+  });
+
   test('a new instance starts with the cached active values', () async {
-    respond = () => json({'s': 'remote'});
+    respond = () => values({'s': 'remote'});
     final first = await init();
     await first.fetchAndActivate();
     final prefs = await SharedPreferences.getInstance();
@@ -193,7 +301,87 @@ void main() {
     final second = await init(defaults: {'s': 'default'});
 
     expect(second.getString('s'), 'remote');
-    expect(second.getSource('s'), ValueSource.remote);
+    expect(second.getSource('s'), RemoteConfigSource.remote);
+  });
+
+  test('a cache saved for another project or user is ignored', () async {
+    for (final (project, user) in [
+      ('https://other.supabase.co/rest/v1', null),
+      ('https://project.supabase.co/rest/v1', 'someone'),
+    ]) {
+      SharedPreferences.setMockInitialValues({
+        'supabase_remote_config.active': jsonEncode({
+          'project': project,
+          'user': user,
+          'values': {'s': 'cached'},
+        }),
+      });
+      final config = await init(defaults: {'s': 'default'});
+
+      expect(config.getString('s'), 'default', reason: '$project $user');
+    }
+  });
+
+  test('a sign-in skips the interval and is cached for that user', () async {
+    final authed = newClient();
+    addTearDown(authed.dispose);
+    final config = await init(on: authed, interval: const Duration(hours: 1));
+    respond = () => values({'beta': false});
+    await config.fetchAndActivate();
+
+    await signIn(authed, 'user-b');
+    respond = () => values({'beta': true});
+    expect(await config.fetchAndActivate(), isTrue);
+    expect(requests, hasLength(2));
+
+    final restarted = await init(on: authed);
+    expect(restarted.getBool('beta'), isTrue);
+    final other = newClient();
+    addTearDown(other.dispose);
+    expect(
+      (await init(on: other)).getBool('beta'),
+      isFalse,
+      reason: 'signed out, so not user-b\'s cache',
+    );
+  });
+
+  test('a fetch that ends after a sign-in fetches for the new user', () async {
+    final authed = newClient();
+    addTearDown(authed.dispose);
+    final config = await init(on: authed);
+    final first = Completer<http.Response>();
+    respond = () => first.future;
+
+    final fetching = config.fetchAndActivate();
+    await signIn(authed, 'user-b');
+    respond = () => values({'beta': true});
+    first.complete(values({'beta': false}));
+
+    expect(await fetching, isTrue);
+    expect(config.getBool('beta'), isTrue);
+    expect(requests, hasLength(2));
+  });
+
+  test('an unreadable store starts from the defaults', () async {
+    SharedPreferences.resetStatic();
+    SharedPreferencesStorePlatform.instance = _FailingStore(reads: true);
+
+    final config = await init(defaults: {'s': 'default'});
+    respond = () => values({'s': 'remote'});
+
+    expect(config.getString('s'), 'default');
+    expect(await config.fetchAndActivate(), isTrue);
+    expect(config.getString('s'), 'remote');
+  });
+
+  test('a failed cache write still activates and reports it', () async {
+    SharedPreferences.resetStatic();
+    SharedPreferencesStorePlatform.instance = _FailingStore(reads: false);
+    final config = await init(defaults: {'s': 'default'});
+    respond = () => values({'s': 'remote'});
+
+    expect(await config.fetchAndActivate(), isTrue);
+    expect(config.getString('s'), 'remote');
   });
 
   test('a corrupt cache starts from the defaults', () async {
@@ -212,9 +400,10 @@ void main() {
       () => json({'code': 'PGRST202', 'message': 'not found'}, 404),
     ),
     ('response that is not an object', () => json([1, 2])),
+    ('response without a values object', () => json({'s': 'flat'})),
   ]) {
     test('a failed fetch ($name) keeps the active values and throws', () async {
-      respond = () => json({'s': 'remote'});
+      respond = () => values({'s': 'remote'});
       final config = await init(defaults: {'s': 'default'});
       await config.fetchAndActivate();
 
@@ -222,7 +411,7 @@ void main() {
       await expectLater(config.fetchAndActivate(), throwsA(anything));
       expect(config.getString('s'), 'remote');
 
-      respond = () => json({'s': 'again'});
+      respond = () => values({'s': 'again'});
       await config.fetchAndActivate();
       expect(
         config.getString('s'),
@@ -231,4 +420,21 @@ void main() {
       );
     });
   }
+}
+
+/// A store whose writes fail, and its reads too when [reads] is set, as a
+/// full or blocked web localStorage or a corrupt preferences file does.
+class _FailingStore extends InMemorySharedPreferencesStore {
+  _FailingStore({required this.reads}) : super.empty();
+
+  final bool reads;
+
+  @override
+  Future<Map<String, Object>> getAll() => reads
+      ? Future.error(PlatformException(code: 'SecurityError'))
+      : super.getAll();
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) =>
+      Future.error(PlatformException(code: 'QuotaExceededError'));
 }
