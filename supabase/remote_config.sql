@@ -28,11 +28,12 @@
 --
 -- History and rollback: a trigger on each config table writes every changed
 -- row (old and new, as jsonb) to remote_config_history, with who changed it
--- (auth.uid(), else the database role) and when. The config version, which
+-- (the JWT's sub, else the database role) and when. The config version, which
 -- fetch returns, goes up by one for each transaction that changes a config
 -- table, so one transaction is one version and a version is never half
--- applied. Concurrent writers take turns (they wait on the version row), so
--- versions follow commit order.
+-- applied. Concurrent writers take turns: a statement that changes a config
+-- table first locks the version row, before any row, so versions follow commit
+-- order and two writers cannot deadlock on it.
 --
 --   select remote_config_rollback(41);    -- service_role only
 --
@@ -48,9 +49,15 @@
 -- before this script was installed (version 0 is what they were then).
 --
 -- To record another table, once it exists and has a primary key (create it
--- after the tables it references, and name no schema but public):
+-- after the tables it references, and name no schema but public), add both
+-- triggers: the first makes writers take turns, the second records:
+--   create trigger remote_config_lock before insert or update or delete
+--     on public.<table> for each statement execute function public.remote_config_record_history();
 --   create trigger remote_config_history after insert or update or delete
 --     on public.<table> for each row execute function public.remote_config_record_history();
+-- A rollback to a version from before a recorded table gained a column leaves
+-- that column out: a row it brings back gets the column's default, and a row
+-- it updates in place keeps its value.
 --
 -- A rule is a jsonb object with exactly one key:
 --   {"all": [rule, ...]}                   every rule matches (an empty list matches)
@@ -65,6 +72,8 @@
 --   {"user": {"in": ["<uuid>", ...]}}      the signed-in user is one of these ids
 --   {"user_list": "beta_testers"}          the signed-in user is in that list of
 --                                          remote_config_user_lists
+--                                          (both hold uuids: a user whose id is not one,
+--                                          from a third-party provider, is in no list)
 --   {"signed_in": true}                    someone is signed in, an anonymous sign-in
 --                                          included (false: nobody is)
 --   {"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}}
@@ -90,8 +99,8 @@
 -- Postgres versions, so a user keeps their bucket for good. The same salt
 -- gives the same users every time, and raising percent keeps everyone who was
 -- already in. Another salt picks other users. The id is the signed-in user's
--- (auth.uid()), else the context's "install_id" string; with neither the rule
--- is false, even at 100.
+-- (the JWT's sub, whatever its shape), else the context's "install_id" string;
+-- with neither the rule is false, even at 100.
 --
 -- Experiments: slices of one salt that do not overlap put no one in two
 -- groups. An experiment is a parameter with experiment set to true, and one
@@ -113,7 +122,7 @@
 --
 -- Who says what: platform, app_version and locale come from the context, which
 -- is whatever the client sends, so a user can fake them. user, user_list and
--- signed_in read the JWT of the request (auth.uid()), never the context, and
+-- signed_in read the JWT of the request (its sub), never the context, and
 -- time reads the database clock. A rollout reads the JWT for a signed-in
 -- user, and the context's install_id for everyone else, so a signed-out
 -- client can choose its own bucket. An "in" list holds strings only, and a
@@ -271,7 +280,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_unit text := coalesce(auth.uid()::text, nullif(p_install_id, ''));
+  v_unit text := coalesce(public.remote_config_user_id(), nullif(p_install_id, ''));
 begin
   if jsonb_typeof(p_exposures) is distinct from 'object' then
     raise exception 'exposures must be a JSON object' using errcode = '22023';
@@ -322,12 +331,6 @@ create table if not exists public.remote_config_history (
   changed_at timestamptz not null default now()
 );
 create index if not exists remote_config_history_version_idx on public.remote_config_history (version);
--- Parameters recorded before experiment existed: rollback restores them with
--- experiment false, as it cannot restore a null.
-update public.remote_config_history set old_row = old_row || '{"experiment": false}'
- where table_name = 'remote_config_parameters' and old_row is not null and not old_row ? 'experiment';
-update public.remote_config_history set new_row = new_row || '{"experiment": false}'
- where table_name = 'remote_config_parameters' and new_row is not null and not new_row ? 'experiment';
 
 alter table public.remote_config_settings enable row level security;
 alter table public.remote_config_history enable row level security;
@@ -450,6 +453,25 @@ begin
 end;
 $$;
 
+-- The signed-in user's id: the "sub" of the request's JWT, as text, or null
+-- when nobody is signed in. Read like Supabase's auth.uid() reads it, but not
+-- cast to uuid, which raises for the ids of third-party providers (Clerk,
+-- Auth0, Firebase) and custom JWTs, and without the auth schema, which plain
+-- Postgres has not. Never raises: claims that are not JSON are no one.
+create or replace function public.remote_config_user_id()
+returns text
+language plpgsql
+stable
+set search_path = ''
+as $$
+begin
+  return coalesce(nullif(nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub', ''),
+                  nullif(current_setting('request.jwt.claim.sub', true), ''));
+exception when others then
+  return null;
+end;
+$$;
+
 -- Fails closed: a rule that remote_config_rule_valid refuses, or a context
 -- that lacks what the rule asks for, is false. p_depth counts the all/any
 -- around p_rule; callers leave it out. Stable, not immutable: it reads the
@@ -513,12 +535,17 @@ begin
       -- The region of a language tag: pt-BR, zh-Hant-TW.
       v_have := array[lower(substring(v_text from '^[A-Za-z]{2,3}-(?:[A-Za-z]{4}-)?([A-Za-z]{2})(?:-|$)'))];
     when 'user' then
-      v_have := array[auth.uid()::text];
+      v_have := array[lower(public.remote_config_user_id())];
     when 'user_list' then
+      -- user_id is a uuid: an id of another shape is in no list. A case, not
+      -- a cast, so that the cast never runs on it and the key index applies.
+      v_text := public.remote_config_user_id();
       return exists (select from public.remote_config_user_lists
-                      where list = v_arg #>> '{}' and user_id = auth.uid());
+                      where list = v_arg #>> '{}'
+                        and user_id = case when v_text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                           then v_text::uuid end);
     when 'signed_in' then
-      return (auth.uid() is not null) = (v_arg = 'true');
+      return (public.remote_config_user_id() is not null) = (v_arg = 'true');
     when 'time' then
       -- A missing bound is null here, which is no bound.
       return coalesce(now() >= public.remote_config_parse_time(v_arg ->> 'after'), true)
@@ -526,7 +553,7 @@ begin
     when 'rollout' then
       -- The signed-in user, never the context's word for it; an empty
       -- install_id is no id. null || ... is null, so no id is false.
-      v_text := coalesce(auth.uid()::text, nullif(v_text, ''));
+      v_text := coalesce(public.remote_config_user_id(), nullif(v_text, ''));
       v_bucket := ('x' || left(md5((v_arg ->> 'salt') || ':' || v_text), 8))::bit(32)::bigint % 10000;
       return coalesce(
         v_bucket >= coalesce((v_arg ->> 'from')::numeric, 0) * 100
@@ -655,10 +682,12 @@ as $$
   select count(*) from gone
 $$;
 
--- The trigger function: one history row per changed row. It is security
--- definer so that nobody else needs access to the history, which makes
--- current_user the owner here: the caller is the role setting (what PostgREST
--- sets, kept through security definer calls), else the login role.
+-- The trigger function, for two triggers on each recorded table: a row
+-- trigger that writes one history row per changed row, and a statement trigger
+-- that locks the version row first. It is security definer so that nobody else
+-- needs access to the history, which makes current_user the owner here: the
+-- caller is the role setting (what PostgREST sets, kept through security
+-- definer calls), else the login role.
 create or replace function public.remote_config_record_history()
 returns trigger
 language plpgsql
@@ -667,8 +696,16 @@ set search_path = ''
 as $$
 declare
   v_version bigint;
-  v_who     text;
 begin
+  -- Before the statement locks any row: every writer takes the version row
+  -- first, then its rows. The other order (rows, then the version row in the
+  -- row trigger) deadlocks two transactions that change the same rows in
+  -- another order, and has rollback wait on a writer that waits on it.
+  if tg_level = 'STATEMENT' then
+    perform from public.remote_config_settings for update;
+    return null;
+  end if;
+
   -- An update that changes nothing is not a version: it would make
   -- "undo the last change" undo nothing.
   if tg_op = 'UPDATE' and to_jsonb(old) = to_jsonb(new) then
@@ -676,25 +713,28 @@ begin
   end if;
 
   -- The first change of a transaction makes the next version, the others
-  -- share it. This row's lock makes concurrent writers wait for each other.
+  -- share it. The statement trigger holds this row's lock already.
   update public.remote_config_settings
      set version = version + case when version_txid = txid_current() then 0 else 1 end,
          version_txid = txid_current()
   returning version into v_version;
 
-  -- auth.uid() only exists on Supabase.
-  if to_regprocedure('auth.uid()') is not null then
-    execute 'select auth.uid()::text' into v_who;
-  end if;
-
   insert into public.remote_config_history (version, table_name, operation, old_row, new_row, changed_by)
   values (v_version, tg_table_name, tg_op, to_jsonb(old), to_jsonb(new),
-          coalesce(v_who, nullif(current_setting('role'), 'none'), session_user));
+          coalesce(public.remote_config_user_id(), nullif(current_setting('role'), 'none'), session_user));
   perform public.remote_config_prune_history();
   return null;
 end;
 $$;
 
+create or replace trigger remote_config_lock before insert or update or delete
+  on public.remote_config_parameters for each statement execute function public.remote_config_record_history();
+create or replace trigger remote_config_lock before insert or update or delete
+  on public.remote_config_conditions for each statement execute function public.remote_config_record_history();
+create or replace trigger remote_config_lock before insert or update or delete
+  on public.remote_config_conditional_values for each statement execute function public.remote_config_record_history();
+create or replace trigger remote_config_lock before insert or update or delete
+  on public.remote_config_user_lists for each statement execute function public.remote_config_record_history();
 create or replace trigger remote_config_history after insert or update or delete
   on public.remote_config_parameters for each row execute function public.remote_config_record_history();
 create or replace trigger remote_config_history after insert or update or delete
@@ -713,6 +753,11 @@ create or replace trigger remote_config_history after insert or update or delete
 -- is built first, because changing the tables writes to the history. Then:
 --   1. delete the rows to remove, tables that reference others first;
 --   2. upsert the rows to bring back, tables that reference others last.
+-- A column added since is not in the older copies, and nothing says what the
+-- old row had in it. So the copies count and the upsert writes only the
+-- columns that every copy has: a row that changed before and after the column
+-- came is still one row (its copies match on those columns), and the other
+-- columns take their default on insert and stay as they are on update.
 -- A row that only changed is updated in place, not deleted and reinserted:
 -- deleting a parent would cascade to children that did not change. The
 -- exception is a table nothing references, where the row is reinserted so
@@ -740,21 +785,36 @@ begin
   end if;
 
   with recursive
-  net as (
-    select u.table_name, u.row_data, sum(u.n) as n
-      from (select table_name, old_row as row_data, 1 as n
-              from public.remote_config_history where version > p_version and old_row is not null
-            union all
-            select table_name, new_row, -1
-              from public.remote_config_history where version > p_version and new_row is not null) u
-     group by u.table_name, u.row_data
-    having sum(u.n) <> 0
+  copies as (
+    select table_name, old_row as row_data, 1 as n
+      from public.remote_config_history where version > p_version and old_row is not null
+    union all
+    select table_name, new_row, -1
+      from public.remote_config_history where version > p_version and new_row is not null
   ),
   -- A table dropped since is left alone.
   changed as (
     select t.table_name, to_regclass(format('public.%I', t.table_name)) as rel
-      from (select distinct table_name from net) t
+      from (select distinct table_name from copies) t
      where to_regclass(format('public.%I', t.table_name)) is not null
+  ),
+  -- The columns the table has now and every copy has a value for.
+  cols as (
+    select c.table_name,
+           (select array_agg(a.attname::text order by a.attnum)
+              from pg_attribute a
+             where a.attrelid = c.rel and a.attnum > 0 and not a.attisdropped
+               and not exists (select from copies x
+                                where x.table_name = c.table_name and not x.row_data ? a.attname::text)) as cols
+      from changed c
+  ),
+  net as (
+    select u.table_name, u.row_data, sum(u.n) as n
+      from (select x.table_name, x.n,
+                   (select jsonb_object_agg(k, x.row_data -> k) from unnest(c.cols) k) as row_data
+              from copies x join cols c on c.table_name = x.table_name) u
+     group by u.table_name, u.row_data
+    having sum(u.n) <> 0
   ),
   -- How many foreign keys deep a table is; the cap also ends a cycle.
   depth as (
@@ -771,9 +831,9 @@ begin
                     from pg_index i
                     join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any (i.indkey)
                    where i.indrelid = c.rel and i.indisprimary),
-           'sets', (select string_agg(format('%1$I = excluded.%1$I', a.attname), ', ')
-                      from pg_attribute a
-                     where a.attrelid = c.rel and a.attnum > 0 and not a.attisdropped),
+           'cols', (select string_agg(quote_ident(k), ', ') from cols l, unnest(l.cols) k where l.table_name = c.table_name),
+           'sets', (select string_agg(format('%1$I = excluded.%1$I', k), ', ')
+                      from cols l, unnest(l.cols) k where l.table_name = c.table_name),
            'leaf', not exists (select from pg_constraint r where r.contype = 'f' and r.confrelid = c.rel),
            'remove', (select coalesce(jsonb_agg(n.row_data), '[]') from net n
                        where n.table_name = c.table_name and n.n < 0),
@@ -800,9 +860,9 @@ begin
 
   for v_t in select e, ord from jsonb_array_elements(v_plan) with ordinality t(e, ord) order by ord loop
     execute format(
-      'insert into %1$s select * from jsonb_populate_recordset(null::%1$s, $1)
+      'insert into %1$s (%4$s) select %4$s from jsonb_populate_recordset(null::%1$s, $1)
          on conflict (%2$s) do update set %3$s',
-      v_t.e ->> 'rel', v_t.e ->> 'pk', v_t.e ->> 'sets')
+      v_t.e ->> 'rel', v_t.e ->> 'pk', v_t.e ->> 'sets', v_t.e ->> 'cols')
       using v_t.e -> 'restore';
   end loop;
 
@@ -820,6 +880,7 @@ revoke all on function
   public.remote_config_parse_version(text),
   public.remote_config_parse_time(text),
   public.remote_config_rule_valid(jsonb, integer),
+  public.remote_config_user_id(),
   public.remote_config_rule_matches(jsonb, jsonb, integer),
   public.remote_config_fetch(jsonb),
   public.remote_config_log_exposures(jsonb, text),

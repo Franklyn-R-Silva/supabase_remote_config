@@ -206,16 +206,29 @@ delete from public.remote_config_conditions where name = 'legacy';
 -- Once more, now that realtime and the policy are there.
 \ir ../remote_config.sql
 
+-- The history of a parameter from before experiments has no experiment key.
+-- Rollback leaves that column out, so it takes its default, and the history
+-- stays as it was. Undone with the transaction.
+begin;
 do $$
 begin
-  assert (select old_row ->> 'experiment' = 'false' and new_row ->> 'experiment' = 'false'
+  assert (select not old_row ? 'experiment' and not new_row ? 'experiment'
             from public.remote_config_history where changed_by = 'legacy'),
-         'a parameter recorded before experiments gets experiment false in the history, so rollback can restore it';
+         'a parameter recorded before experiments stays as recorded';
+  perform public.remote_config_rollback(-1);
+  assert (select default_value = '"a"' and not experiment from public.remote_config_parameters where key = 'old'),
+         'rolled back across the experiment column, which takes its default';
+end
+$$;
+rollback;
+
+do $$
+begin
   delete from public.remote_config_history where changed_by = 'legacy';
 
   assert (select count(*) from pg_proc
-           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 11,
-         'eleven functions, no duplicates';
+           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 12,
+         'twelve functions, no duplicates';
   assert (select count(*) from cron.job) = 1 and exists (select from cron.job
            where jobname = 'remote_config_prune_exposures' and command = 'select public.remote_config_prune_exposures()'),
          'one daily job, however often the script runs';
@@ -234,6 +247,9 @@ begin
          'no policies';
   assert (select count(*) from pg_trigger where tgname = 'remote_config_history' and not tgisinternal) = 4,
          'one history trigger on each config table, no duplicates';
+  -- 30: before, for each statement, on insert, update and delete.
+  assert (select count(*) from pg_trigger where tgname = 'remote_config_lock' and not tgisinternal and tgtype = 30) = 4,
+         'one lock trigger on each config table, before any row is locked, no duplicates';
   assert exists (select from pg_constraint where conname = 'remote_config_conditions_rule_valid'),
          'the rule check is installed';
   assert (select provolatile from pg_proc where proname = 'remote_config_rule_matches') = 's',
@@ -1519,6 +1535,55 @@ $$;
 drop table public.remote_config_later;
 delete from public.remote_config_parameters where key = 'l_param';
 
+\echo '== a column added later: a rollback past it restores the other columns, and the new one takes its default or keeps its value'
+-- Recorded with both triggers, as the header says. The second table makes the
+-- first one referenced, so its rows are updated in place, not reinserted.
+create table public.remote_config_schema (
+  name  text primary key,
+  label text not null
+);
+create trigger remote_config_lock before insert or update or delete
+  on public.remote_config_schema for each statement execute function public.remote_config_record_history();
+create trigger remote_config_history after insert or update or delete
+  on public.remote_config_schema for each row execute function public.remote_config_record_history();
+create table public.remote_config_schema_kid (
+  id     text primary key,
+  parent text not null references public.remote_config_schema (name)
+);
+insert into public.remote_config_schema values ('s1', 'a'), ('s2', 'b');
+insert into public.remote_config_schema_kid values ('k1', 's1');
+select test.mark('c0') \gset
+-- s1 changes before the column came and again after it; s2 goes, s3 comes.
+update public.remote_config_schema set label = 'a1' where name = 's1';
+delete from public.remote_config_schema where name = 's2';
+insert into public.remote_config_schema values ('s3', 'c');
+alter table public.remote_config_schema
+  add column enabled boolean not null default true,
+  add column note text;
+update public.remote_config_schema set label = 'a2', enabled = false, note = 'n' where name = 's1';
+insert into public.remote_config_schema values ('s4', 'd', false, 'm');
+select test.mark('c1'), set_config('test.snapc1', (select jsonb_agg(to_jsonb(t) order by name)::text from public.remote_config_schema t), false) as snapc1 \gset
+do $$
+begin
+  perform test.act_as('service_role');
+  perform public.remote_config_rollback(test.marked('c0'));
+  perform test.act_as('postgres');
+  assert (select jsonb_agg(to_jsonb(t) order by name) from public.remote_config_schema t)
+           = '[{"name": "s1", "label": "a", "enabled": false, "note": "n"},
+               {"name": "s2", "label": "b", "enabled": true, "note": null}]',
+         'back past the column: s1 is updated in place and keeps its new columns, s2 comes back with their defaults';
+
+  -- And forward again: the version before the rollback is one with the columns.
+  perform test.act_as('service_role');
+  perform public.remote_config_rollback(test.marked('c1'));
+  perform test.act_as('postgres');
+  assert (select jsonb_agg(to_jsonb(t) order by name) from public.remote_config_schema t) = current_setting('test.snapc1')::jsonb,
+         'the rollback undone, every column is as it was';
+end
+$$;
+drop table public.remote_config_schema_kid;
+drop table public.remote_config_schema;
+
 \echo '== back to the first state: the history of a dropped table is skipped'
 do $$
 begin
@@ -1609,6 +1674,169 @@ begin
 end
 $$;
 
+\echo '== a JWT whose sub is not a uuid, on a database without the auth schema: no rule, fetch or write raises'
+-- The ids of Clerk, Auth0 or Firebase. Rolled back, with the auth schema.
+begin;
+drop schema auth cascade;
+insert into public.remote_config_user_lists (list, user_id) values ('beta_testers', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+insert into public.remote_config_parameters (key, value_type, default_value) values ('np_plan', 'string', '"free"');
+insert into public.remote_config_conditions (name, priority, rule) values
+  ('np_user',    94, '{"user": {"in": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]}}'),
+  ('np_list',    93, '{"user_list": "beta_testers"}'),
+  -- user_2abc is in bucket 6924 for the salt welcome: out at 69.24, in at 69.25.
+  ('np_rollout', 92, '{"rollout": {"salt": "welcome", "percent": 69.24}}'),
+  ('np_in',      91, '{"signed_in": true}');
+insert into public.remote_config_conditional_values (parameter_key, condition_name, value_type, value) values
+  ('np_plan', 'np_user',    'string', '"user"'),
+  ('np_plan', 'np_list',    'string', '"list"'),
+  ('np_plan', 'np_rollout', 'string', '"rollout"'),
+  ('np_plan', 'np_in',      'string', '"in"');
+do $$
+begin
+  perform test.jwt('{"sub": "user_2abc", "role": "authenticated"}');
+  assert public.remote_config_user_id() = 'user_2abc', 'the sub, as text';
+  call test.rules($j$[
+    [{"signed_in": true},  {}, true],
+    [{"signed_in": false}, {}, false],
+    [{"user": {"in": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]}}, {}, false],
+    [{"user": {"in": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]}}, {"user": "user_2abc"}, false],
+    [{"user_list": "beta_testers"}, {}, false],
+    [{"user_list": "nobody"}, {}, false],
+    [{"rollout": {"salt": "welcome", "percent": 69.24}}, {}, false],
+    [{"rollout": {"salt": "welcome", "percent": 69.25}}, {}, true],
+    [{"rollout": {"salt": "welcome", "percent": 69.25}}, {"install_id": "install-1"}, true],
+    [{"rollout": {"salt": "welcome", "percent": 17.1}},  {"install_id": "install-1"}, false],
+    [{"all": [{"signed_in": true}, {"platform": {"in": ["ios"]}}]}, {"platform": "ios"}, true]
+  ]$j$);
+
+  -- A uuid in capitals is still that user.
+  perform test.jwt('{"sub": "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"}');
+  call test.rules($j$[
+    [{"user_list": "beta_testers"}, {}, true],
+    [{"user": {"in": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]}}, {}, true]
+  ]$j$);
+
+  -- Through fetch, as an app calls it: every condition is evaluated.
+  perform test.jwt('{"sub": "user_2abc", "role": "authenticated"}');
+  perform test.act_as('authenticated');
+  assert public.remote_config_fetch() -> 'values' ->> 'np_plan' = 'in', 'signed in, and nothing more';
+  perform test.act_as('postgres');
+  update public.remote_config_conditions set rule = '{"rollout": {"salt": "welcome", "percent": 69.25}}' where name = 'np_rollout';
+  perform test.act_as('authenticated');
+  assert public.remote_config_fetch() -> 'values' ->> 'np_plan' = 'rollout', 'in the rollout';
+  perform test.act_as('postgres');
+
+  -- A config write is recorded with that id, and with the role without one.
+  perform test.act_as('authenticated');
+  perform test.admin_set('by a third-party user');
+  perform test.act_as('postgres');
+  assert (select changed_by from public.remote_config_history order by id desc limit 1) = 'user_2abc',
+         'the history has the id';
+  perform test.jwt('{"role": "authenticated"}');
+  perform test.act_as('authenticated');
+  perform test.admin_set('by role');
+  perform test.act_as('postgres');
+  assert (select changed_by from public.remote_config_history order by id desc limit 1) = 'authenticated',
+         'no sub, the role';
+
+  -- An exposure is logged with that id as its unit, not the install id.
+  insert into public.remote_config_parameters (key, value_type, default_value, experiment)
+    values ('np_exp', 'string', '"control"', true);
+  perform test.jwt('{"sub": "user_2abc", "role": "authenticated"}');
+  perform test.act_as('authenticated');
+  perform public.remote_config_log_exposures('{"np_exp": "control"}', 'install-1');
+  perform test.act_as('postgres');
+  assert (select unit from public.remote_config_exposures where parameter_key = 'np_exp') = 'user_2abc',
+         'the unit is the user';
+end
+$$;
+rollback;
+
+\echo '== the user id: the claims first, the legacy setting next, and never an error'
+do $$
+declare
+  v_claims text;
+begin
+  foreach v_claims in array array['', 'not json', '{"sub": ', '[1]', '"user_2abc"', '1', 'null', '{}',
+                                  '{"sub": null}', '{"sub": ""}', '{"role": "anon"}'] loop
+    perform set_config('request.jwt.claims', v_claims, true);
+    assert public.remote_config_user_id() is null, format('claims %L are no one', v_claims);
+    assert public.remote_config_rule_matches('{"signed_in": false}', '{}'), format('claims %L: signed out', v_claims);
+    assert public.remote_config_fetch() is not null, format('claims %L: fetch works', v_claims);
+  end loop;
+
+  perform set_config('request.jwt.claims', '{"sub": 42}', true);
+  assert public.remote_config_user_id() = '42', 'a number is its text';
+
+  perform set_config('request.jwt.claims', '', true);
+  perform set_config('request.jwt.claim.sub', 'legacy_1', true);
+  assert public.remote_config_user_id() = 'legacy_1', 'the legacy setting, with no claims';
+  perform set_config('request.jwt.claims', '{"role": "anon"}', true);
+  assert public.remote_config_user_id() = 'legacy_1', 'the legacy setting, with claims that have no sub';
+  perform set_config('request.jwt.claims', '{"sub": "user_2abc"}', true);
+  assert public.remote_config_user_id() = 'user_2abc', 'the claims first';
+  perform set_config('request.jwt.claim.sub', '', true);
+  assert public.remote_config_user_id() = 'user_2abc', 'an empty legacy setting is none';
+  perform test.jwt(null);
+end
+$$;
+
+-- =============================================================================
+-- Concurrent writers
+-- =============================================================================
+
+\echo '== two transactions that change the same rows in another order take turns, and both commit'
+-- A second session through dblink, which the Postgres image ships. The first
+-- changes cw_a, then waits for the other to be waiting, then changes cw_b. The
+-- other changes cw_b alone. With the version row locked after the row, the
+-- other one holds cw_b and waits for the version row while the first waits
+-- for cw_b: a deadlock.
+create extension dblink;
+insert into public.remote_config_parameters (key, value_type, default_value)
+  values ('cw_a', 'string', '"x"'), ('cw_b', 'string', '"y"');
+select test.mark('cw') \gset
+do $$
+begin
+  perform dblink_connect('cw', format('dbname=%s user=postgres application_name=cw', current_database()));
+end
+$$;
+begin;
+update public.remote_config_parameters set description = 'one' where key = 'cw_a';
+do $$
+begin
+  perform dblink_send_query('cw', $q$update public.remote_config_parameters set description = 'two' where key = 'cw_b'$q$);
+  for i in 1..200 loop
+    exit when exists (select from pg_stat_activity where application_name = 'cw' and wait_event_type = 'Lock');
+    perform pg_sleep(0.05);
+  end loop;
+  assert exists (select from pg_stat_activity where application_name = 'cw' and wait_event_type = 'Lock'),
+         'the other session waits for us';
+end
+$$;
+update public.remote_config_parameters set description = 'one b' where key = 'cw_b';
+commit;
+do $$
+declare
+  v_status text;
+begin
+  select status into v_status from dblink_get_result('cw') as r(status text);
+  assert v_status = 'UPDATE 1', 'the other session committed its change';
+  perform from dblink_get_result('cw') as r(status text);
+  perform dblink_disconnect('cw');
+
+  assert (select array_agg(description order by key) from public.remote_config_parameters where key like 'cw\_%')
+           = array['one', 'two'], 'cw_a is the first one''s, cw_b the second one''s, which ran last';
+  assert (select version from public.remote_config_settings) = test.marked('cw') + 2, 'two transactions, two versions';
+  assert (select array_agg(version order by id) from public.remote_config_history where version > test.marked('cw'))
+           = array[test.marked('cw') + 1, test.marked('cw') + 1, test.marked('cw') + 2],
+         'the first one''s two changes share a version, the second one''s comes after';
+  assert (select old_row ->> 'description' from public.remote_config_history where version = test.marked('cw') + 2) = 'one b',
+         'the second one changed what the first left';
+end
+$$;
+drop extension dblink;
+delete from public.remote_config_parameters where key like 'cw\_%';
+
 -- =============================================================================
 -- Who may do what
 -- =============================================================================
@@ -1640,6 +1868,7 @@ begin
     perform test.expect_error($q$select public.remote_config_rollback(0)$q$, '42501');
     perform test.expect_error($q$select public.remote_config_prune_history()$q$, '42501');
     perform test.expect_error($q$select public.remote_config_record_history()$q$, '42501');
+    perform test.expect_error($q$select public.remote_config_user_id()$q$, '42501');
     perform test.expect_error($q$select public.remote_config_rule_valid('{}')$q$, '42501');
     perform test.expect_error($q$select public.remote_config_parse_version('1')$q$, '42501');
     perform test.expect_error($q$select public.remote_config_parse_time('2000-01-01T00:00:00Z')$q$, '42501');

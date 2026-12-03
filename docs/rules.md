@@ -85,6 +85,9 @@ The details:
 - **Users.** `user` ids must be uuids, as in Supabase Auth. `user_list` reads
   the table `remote_config_user_lists`, one row per list and user, which has
   no foreign key to `auth.users`: an id that is not a user matches nobody.
+  If your users sign in with a third-party provider (Clerk, Auth0, Firebase)
+  their id is not a uuid: `signed_in` and `rollout` work for them, `user` and
+  `user_list` never match, since both hold uuids.
 
   ```sql
   insert into remote_config_user_lists (list, user_id)
