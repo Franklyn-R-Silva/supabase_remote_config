@@ -155,6 +155,22 @@ create function realtime.send(payload jsonb, event text, topic text, private boo
   insert into realtime.messages (topic, extension, payload, event, private)
   values (topic, 'broadcast', payload, event, private)
 $$;
+-- pg_cron's schema, cut down to what the script touches: its jobs, and schedule
+-- and unschedule. schedule only inserts, so a script that ran twice without
+-- replacing its job would leave two.
+create schema cron;
+create table cron.job (
+  jobid    bigint generated always as identity primary key,
+  schedule text not null,
+  command  text not null,
+  jobname  text
+);
+create function cron.schedule(job_name text, schedule text, command text) returns bigint language sql as $$
+  insert into cron.job (jobname, schedule, command) values (job_name, schedule, command) returning jobid
+$$;
+create function cron.unschedule(job_id bigint) returns boolean language sql as $$
+  delete from cron.job where jobid = job_id returning true
+$$;
 -- The rule function before p_depth, the priority constraint before it was
 -- deferrable, and no check on the rule, with a rule that check would refuse.
 create function public.remote_config_rule_matches(p_rule jsonb, p_context jsonb) returns boolean
@@ -166,6 +182,7 @@ alter table public.remote_config_conditions
 insert into public.remote_config_conditions (name, priority, rule) values ('legacy', 1, '{"region": {"in": ["BR"]}}');
 -- Before experiments: no such column, and a parameter in the history without it.
 alter table public.remote_config_parameters drop column experiment;
+alter table public.remote_config_settings drop column exposures_keep_days;
 insert into public.remote_config_history (version, table_name, operation, old_row, new_row, changed_by) values
   (0, 'remote_config_parameters', 'UPDATE',
    '{"key": "old", "value_type": "string", "default_value": "a", "description": ""}',
@@ -197,8 +214,13 @@ begin
   delete from public.remote_config_history where changed_by = 'legacy';
 
   assert (select count(*) from pg_proc
-           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 10,
-         'ten functions, no duplicates';
+           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 11,
+         'eleven functions, no duplicates';
+  assert (select count(*) from cron.job) = 1 and exists (select from cron.job
+           where jobname = 'remote_config_prune_exposures' and command = 'select public.remote_config_prune_exposures()'),
+         'one daily job, however often the script runs';
+  assert (select exposures_keep_days from public.remote_config_settings) = 90,
+         'an install from before exposures keeps them 90 days';
   assert (select bool_and(relrowsecurity) from pg_class
            where oid in ('public.remote_config_parameters'::regclass,
                          'public.remote_config_conditions'::regclass,
@@ -1085,7 +1107,7 @@ begin
   perform test.act_as('anon');
   -- An experiment, a parameter that stopped being one, one that never was, and one that does not exist.
   perform public.remote_config_log_exposures(
-    '{"exp_b": "control", "exp_a": true, "welcome_text": "Hello", "nope": 1}', 'install-1');
+    '{"exp_b": "control", "exp_a": false, "welcome_text": "Hello", "nope": 1}', 'install-1');
   perform test.act_as('postgres');
   assert (select count(*) from public.remote_config_exposures) = 1, 'only the experiment is logged';
   assert (select parameter_key = 'exp_b' and value = '"control"' and unit = 'install-1'
@@ -1105,9 +1127,24 @@ begin
   update public.remote_config_parameters set experiment = true where key = 'exp_a';
   v_version := (select version from public.remote_config_settings);
   perform test.act_as('anon');
-  perform public.remote_config_log_exposures('{"exp_a": true, "Exp_c": 5}', 'install-3');
+  perform public.remote_config_log_exposures('{"exp_a": false, "Exp_c": 0}', 'install-3');
   perform test.act_as('postgres');
   assert (select count(*) from public.remote_config_exposures) = 5, 'a batch of two';
+
+  -- A value the parameter cannot have is not kept: not the default or a
+  -- conditional value, another type, or the right text in the wrong type.
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_b": "invented"}', 'install-3');
+  perform public.remote_config_log_exposures('{"exp_b": null, "exp_a": true, "Exp_c": "0"}', 'install-3');
+  perform public.remote_config_log_exposures('{"exp_b": {"a": 1}}', 'install-3');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures) = 5, 'invented values are dropped';
+  -- jsonb compares numbers by value, so 0.0 is the default 0.
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"Exp_c": 0.0}', 'install-5');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures where unit = 'install-5') = 1, '0.0 is the value 0';
+  delete from public.remote_config_exposures where unit = 'install-5';
 
   -- The next day, the same unit and value count again.
   update public.remote_config_exposures set seen_on = seen_on - 1;
@@ -1156,6 +1193,61 @@ begin
 end
 $$;
 
+\echo '== a unit logs at most 100 rows a day: the rest are skipped, not refused'
+do $$
+declare
+  v_today date := (now() at time zone 'UTC')::date;
+begin
+  -- A unit that already has 98 rows today, so there is room for two.
+  insert into public.remote_config_exposures (parameter_key, value, unit)
+  select 'filler', to_jsonb(i), 'install-cap' from generate_series(1, 98) i;
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_b": "control", "exp_a": false, "Exp_c": 0}', 'install-cap');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures where unit = 'install-cap') = 100,
+         'two of the three rows, and no error';
+
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_b": "treatment"}', 'install-cap');
+  perform public.remote_config_log_exposures('{"exp_b": "treatment"}', 'install-other');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures where unit = 'install-cap') = 100, 'a unit at the cap adds nothing';
+  assert (select count(*) from public.remote_config_exposures where unit = 'install-other') = 1, 'another unit is not held back';
+
+  -- The cap is a day's: yesterday's rows leave room today.
+  update public.remote_config_exposures set seen_on = v_today - 1 where unit = 'install-cap';
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_b": "treatment"}', 'install-cap');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures where unit = 'install-cap' and seen_on = v_today) = 1,
+         'a new day, room again';
+  delete from public.remote_config_exposures where unit in ('install-cap', 'install-other');
+end
+$$;
+
+\echo '== prune_exposures deletes the exposures older than exposures_keep_days, for service_role'
+do $$
+declare
+  v_today date := (now() at time zone 'UTC')::date;
+begin
+  assert (select exposures_keep_days from public.remote_config_settings) = 90, 'ninety days by default';
+  perform test.expect_error($q$update public.remote_config_settings set exposures_keep_days = 0$q$, '23514');
+
+  insert into public.remote_config_exposures (parameter_key, value, unit, seen_on) values
+    ('exp_b', '"control"', 'old-1', v_today - 91), ('exp_b', '"control"', 'old-2', v_today - 90),
+    ('exp_b', '"control"', 'old-3', v_today - 3), ('exp_b', '"control"', 'old-4', v_today);
+  perform test.act_as('service_role');
+  assert public.remote_config_prune_exposures() = 1, 'only the day before the last 90 goes';
+  update public.remote_config_settings set exposures_keep_days = 2;
+  assert public.remote_config_prune_exposures() = 2, 'with 2 days kept, the 90 and the 3 go';
+  assert public.remote_config_prune_exposures() = 0, 'and nothing is left to delete';
+  update public.remote_config_settings set exposures_keep_days = 90;
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures where unit like 'old-%') = 1, 'the recent row stays';
+  delete from public.remote_config_exposures where unit like 'old-%';
+end
+$$;
+
 \echo '== deleting an experiment keeps its results, and stops new ones'
 do $$
 declare
@@ -1163,7 +1255,7 @@ declare
 begin
   assert v_count = 1, 'one exposure of Exp_c';
   delete from public.remote_config_parameters where key = 'Exp_c';
-  perform public.remote_config_log_exposures('{"Exp_c": 6}', 'install-4');
+  perform public.remote_config_log_exposures('{"Exp_c": 0}', 'install-4');
   assert (select count(*) from public.remote_config_exposures where parameter_key = 'Exp_c') = v_count,
          'the result stays and nothing is added';
 
@@ -1558,6 +1650,8 @@ begin
                                  values ('exp_b', '"x"', 'me')$q$, '42501');
     perform test.expect_error($q$delete from public.remote_config_exposures$q$, '42501');
     perform test.expect_error($q$select nextval('public.remote_config_exposures_id_seq')$q$, '42501');
+    perform test.expect_error($q$select public.remote_config_prune_exposures()$q$, '42501');
+    perform test.expect_error($q$update public.remote_config_settings set exposures_keep_days = 1$q$, '42501');
     perform public.remote_config_log_exposures('{}', 'install-1');
     assert public.remote_config_fetch('{"platform": "android"}') -> 'values' ->> 'welcome_text' = 'Hello, Android',
            format('%s fetches the resolved values', v_role);

@@ -102,9 +102,14 @@
 -- reads one calls remote_config_log_exposures({"<key>": <value>}, install_id),
 -- which records that this user (else this install) saw the value, once a day,
 -- and remote_config_experiment_results counts them (service_role only). The
--- client sends the value and the install id, so exposures can be forged: they
--- count who saw what for a decision, they prove nothing. Old rows go with:
---   delete from remote_config_exposures where seen_on < current_date - 90;
+-- client sends the install id, so exposures can be forged: they count who saw
+-- what for a decision, they prove nothing. Only a value the parameter can have
+-- (its default or a conditional value) is kept, and a unit logs at most 100
+-- rows a day.
+-- Exposures older than exposures_keep_days (remote_config_settings, default
+-- 90) are deleted by remote_config_prune_exposures(), service_role only. Where
+-- pg_cron exists this script schedules it daily as the job
+-- 'remote_config_prune_exposures'; elsewhere call it yourself.
 --
 -- Who says what: platform, app_version and locale come from the context, which
 -- is whatever the client sends, so a user can fake them. user, user_list and
@@ -248,11 +253,17 @@ create or replace view public.remote_config_experiment_results with (security_in
 revoke all on table public.remote_config_experiment_results from public, anon, authenticated;
 grant select on table public.remote_config_experiment_results to service_role;
 
+-- Finds one unit's rows of a day, for the cap below.
+create index if not exists remote_config_exposures_unit_idx on public.remote_config_exposures (unit, seen_on);
+
 -- Records that this user saw these values: p_exposures is {"<key>": <value>,
--- ...}. Only keys of experiment parameters are kept, and the value is the
--- client's word, stored as data and never checked against the parameter. The
--- unit is the signed-in user, else p_install_id; with neither, nothing is
--- logged. A unit counts once per value and day. More than 50 keys is refused.
+-- ...}. Only keys of experiment parameters are kept, and only a value the
+-- parameter can have: its default or one of its conditional values. The unit
+-- is the signed-in user, else p_install_id; with neither, nothing is logged.
+-- A unit counts once per value and day, and at most 100 rows a day: the rest
+-- are skipped, not refused. More than 50 keys in a call is refused.
+-- shortcut: calls of one unit that run at the same moment can pass the cap
+-- together, by at most 50 rows each; there is no lock to take them in turn.
 create or replace function public.remote_config_log_exposures(p_exposures jsonb, p_install_id text default null)
 returns void
 language plpgsql
@@ -273,6 +284,11 @@ begin
     from jsonb_each(p_exposures) e
     join public.remote_config_parameters p on p.key = e.key and p.experiment
    where v_unit is not null
+     and (p.default_value = e.value
+          or exists (select from public.remote_config_conditional_values v
+                      where v.parameter_key = p.key and v.value = e.value))
+   limit greatest(100 - (select count(*) from public.remote_config_exposures x
+                          where x.unit = v_unit and x.seen_on = (now() at time zone 'UTC')::date), 0)
   on conflict do nothing;
 end;
 $$;
@@ -291,6 +307,9 @@ create table if not exists public.remote_config_settings (
   history_keep integer not null default 100 check (history_keep >= 1)
 );
 insert into public.remote_config_settings default values on conflict do nothing;
+-- How many days the exposures are kept, for remote_config_prune_exposures.
+alter table public.remote_config_settings
+  add column if not exists exposures_keep_days integer not null default 90 check (exposures_keep_days >= 1);
 
 create table if not exists public.remote_config_history (
   id         bigint generated always as identity primary key,
@@ -318,7 +337,7 @@ revoke all on table public.remote_config_settings, public.remote_config_history
   from public, anon, authenticated, service_role;
 revoke all on sequence public.remote_config_history_id_seq from public, anon, authenticated, service_role;
 grant select on table public.remote_config_settings, public.remote_config_history to service_role;
-grant update (history_keep) on table public.remote_config_settings to service_role;
+grant update (history_keep, exposures_keep_days) on table public.remote_config_settings to service_role;
 
 -- =============================================================================
 -- Rules
@@ -619,6 +638,23 @@ as $$
   select count(*) from gone
 $$;
 
+-- Deletes the exposures seen more than exposures_keep_days days ago (UTC
+-- days) and returns how many rows went. Scheduled daily where pg_cron exists
+-- (see the end of this script); elsewhere, call it yourself.
+create or replace function public.remote_config_prune_exposures()
+returns bigint
+language sql
+security definer
+set search_path = ''
+as $$
+  with gone as (
+    delete from public.remote_config_exposures e
+     using public.remote_config_settings s
+     where e.seen_on < (now() at time zone 'UTC')::date - s.exposures_keep_days
+    returning 1)
+  select count(*) from gone
+$$;
+
 -- The trigger function: one history row per changed row. It is security
 -- definer so that nobody else needs access to the history, which makes
 -- current_user the owner here: the caller is the role setting (what PostgREST
@@ -789,6 +825,7 @@ revoke all on function
   public.remote_config_log_exposures(jsonb, text),
   public.remote_config_record_history(),
   public.remote_config_prune_history(),
+  public.remote_config_prune_exposures(),
   public.remote_config_rollback(bigint)
   from public, anon, authenticated;
 
@@ -803,7 +840,8 @@ grant execute on function
 grant execute on function public.remote_config_fetch(jsonb), public.remote_config_log_exposures(jsonb, text)
   to anon, authenticated, service_role;
 -- Only server code may undo or prune.
-grant execute on function public.remote_config_prune_history(), public.remote_config_rollback(bigint) to service_role;
+grant execute on function public.remote_config_prune_history(), public.remote_config_prune_exposures(),
+  public.remote_config_rollback(bigint) to service_role;
 
 -- =============================================================================
 -- Live updates
@@ -852,6 +890,26 @@ begin
   create policy "remote_config: clients receive changes"
     on realtime.messages for select to anon, authenticated
     using ((select realtime.topic()) = 'remote_config' and realtime.messages.extension = 'broadcast');
+end
+$install$;
+
+-- =============================================================================
+-- Retention of exposures
+-- =============================================================================
+
+-- Only where pg_cron is installed: plain Postgres has no cron schema. Run this
+-- script again after enabling it. The job has a fixed name and is replaced,
+-- so running the script again never makes a second one.
+do $install$
+begin
+  if to_regclass('cron.job') is null
+     or to_regprocedure('cron.schedule(text,text,text)') is null
+     or to_regprocedure('cron.unschedule(bigint)') is null then
+    return;
+  end if;
+
+  perform cron.unschedule(jobid) from cron.job where jobname = 'remote_config_prune_exposures';
+  perform cron.schedule('remote_config_prune_exposures', '23 3 * * *', 'select public.remote_config_prune_exposures()');
 end
 $install$;
 

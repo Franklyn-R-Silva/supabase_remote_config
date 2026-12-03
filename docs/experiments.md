@@ -56,7 +56,8 @@ call to `remote_config_log_exposures`, with the install id. So:
 - `FakeRemoteConfig` logs nothing.
 
 The server keeps one row per user, value and day. The user is the signed-in
-user, else the install id. A call carries at most 50 experiments.
+user, else the install id. A call carries at most 50 experiments, and one user
+or install logs at most 100 rows a day.
 
 ## Read the results
 
@@ -86,20 +87,37 @@ select e.value,
 
 ## Trust
 
-The client sends the value and the install id, and `anon` can call the
-function, so anyone with your anon key can log any value of an experiment for
-any install id, and fill the table. Only a signed-in user's id is safe: it
-comes from the JWT, not from the call. The value is stored as data and never
-checked against the parameter. Use the numbers to choose between variants, not
-to bill or to prove anything.
+`anon` can call `remote_config_log_exposures`, so anyone with your anon key
+can log exposures. The server limits what they can do:
+
+- It keeps only a value the parameter can have, its default or one of its
+  conditional values, so nobody can invent a value. The check is against the
+  current config: a value you have since changed or removed is dropped, so an
+  old cached value is not counted after you edit the experiment.
+- A user or install logs at most 100 rows a day, and the rest are skipped.
+  A row is one value of one experiment, so a real app stays far below it.
+
+But the install id comes from the call, so anyone can still log a real value
+for any number of made-up install ids, and so skew the counts or add rows. Only
+a signed-in user's id is safe: it comes from the JWT. Use the numbers to choose
+between variants, not to bill or to prove anything.
 
 ## Clean up
 
-Nothing deletes old rows for you. Keep the last 90 days, say:
+Exposures older than `exposures_keep_days` days (90 by default, a column of
+`remote_config_settings`) are deleted by `remote_config_prune_exposures()`,
+which returns how many rows it deleted. Where `pg_cron` is installed, the
+script schedules it daily as the job `remote_config_prune_exposures`, and
+running the script again replaces that job. Without `pg_cron`, call it
+yourself, from a scheduled function or by hand:
 
 ```sql
-delete from remote_config_exposures where seen_on < current_date - 90;
+update remote_config_settings set exposures_keep_days = 30;  -- optional
+select remote_config_prune_exposures();
 ```
+
+If you install `pg_cron` later, run the script again to schedule the job. Only
+`service_role` can call the function or change the setting.
 
 To end an experiment, set `experiment` to `false`, delete its conditions, and
 keep or delete its rows: deleting a parameter does not delete its results.
