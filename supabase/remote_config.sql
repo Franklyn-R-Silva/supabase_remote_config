@@ -21,7 +21,7 @@
 --   values ('welcome_text', 'ios', 'string', '"Hello, iPhone"');
 --
 --   select remote_config_fetch('{"platform": "ios"}');
---   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3}
+--   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3, "next_change_at": null}
 --
 -- Value types: 'string', 'number', 'boolean' (the jsonb of that type) and
 -- 'json' (an object or an array).
@@ -88,6 +88,12 @@
 -- remote_config_conditions refuses it on insert and update. When this script
 -- finds such a rule already in the table, it stops, installs nothing and names
 -- the conditions: fix or delete them, then run it again.
+--
+-- Time windows: now() crossing an "after" or a "before" changes what fetch
+-- returns without any table changing, so fetch also returns next_change_at,
+-- the nearest such instant after now() among all conditions (ISO 8601, UTC;
+-- null when there is none). Apps that listen for updates fetch again then.
+-- It says when something changes, never what.
 --
 -- Live updates: where the realtime schema exists (Supabase projects have it),
 -- every statement that changes one of these tables sends an empty private
@@ -426,10 +432,12 @@ alter table public.remote_config_conditions
 -- Fetch
 -- =============================================================================
 
--- {"values": {key: value, ...}, "version": n} for every parameter: the value
--- of the highest-priority matching condition that has one, else the default
--- ({} without parameters), and the config version they belong to. The map is
--- wrapped so fields added next to "values" never collide with a parameter key.
+-- {"values": {key: value, ...}, "version": n, "next_change_at": t} for every
+-- parameter: the value of the highest-priority matching condition that has
+-- one, else the default ({} without parameters), the config version they
+-- belong to, and the nearest "time" bound still to come (see the header).
+-- The map is wrapped so fields added next to "values" never collide with a
+-- parameter key.
 create or replace function public.remote_config_fetch(p_context jsonb default '{}')
 returns jsonb
 language sql
@@ -452,7 +460,14 @@ as $$
                order by m.priority desc
                limit 1),
              p.default_value)), '{}'),
-           'version', (select s.version from public.remote_config_settings s))
+           'version', (select s.version from public.remote_config_settings s),
+           -- "time" bounds sit under any depth of all/any, so look for the key
+           -- everywhere (lax mode repeats some hits, which min ignores).
+           'next_change_at', (select to_char(min(t) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                                from (select public.remote_config_parse_time(b #>> '{}') as t
+                                        from public.remote_config_conditions c,
+                                             jsonb_path_query(c.rule, '$.**."time".*') b) bounds
+                               where t > now()))
     from public.remote_config_parameters p;
 $$;
 

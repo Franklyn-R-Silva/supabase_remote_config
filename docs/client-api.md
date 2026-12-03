@@ -132,3 +132,27 @@ request per `minimumFetchInterval`.
   interval.
 - Calls that overlap share one request, so a fetch at startup and one on
   resume do not both go out.
+
+## Live updates
+
+`onConfigUpdated` is a `Stream<Set<String>>` of the keys whose fetched values
+differ from the active ones. It fetches and does not activate: call
+`activate()` when the app is ready. The first listener opens a private
+Realtime channel and the last one to cancel leaves it, so an app that never
+listens opens no socket. While someone listens, the client fetches again,
+whatever `minimumFetchInterval` says, when:
+
+- A config table changes. The database sends an empty "changed" signal, and
+  the client waits a random 1 to 5 seconds.
+- The app is shown again after being hidden.
+- A time condition starts or ends. That changes the values with no table
+  change, so there is no signal: `remote_config_fetch` also returns
+  `next_change_at`, the nearest `after` or `before` still to come (UTC, or
+  `null`), and the client fetches at that moment plus a random 0 to 60
+  seconds, so that the devices do not all hit Postgres in the same second.
+  It reveals only when something changes, not what. Each fetch replaces the
+  pending one, and a wait longer than 24 hours is cut to 24, then the fetch
+  there schedules what is left.
+
+A refetch that fails is dropped without an error: the next signal or resume
+tries again.
