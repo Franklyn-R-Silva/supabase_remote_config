@@ -13,7 +13,14 @@ Install with `flutter pub add supabase_remote_config` and import `package:supaba
 
 ## Docs
 
-- [README](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/README.md): Install, the Flutter client, how fetch, activate, the interval and the getters behave
+- [README](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/README.md): The tour: install, quick start, targeting, configuration, security, FAQ
+- [Getting started](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/docs/getting-started.md): Installing, running the SQL in the SQL editor or as a migration, the first parameter
+- [Parameters, conditions and rules](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/docs/rules.md): Value types, conditions and priorities, the rule format, how a value is chosen, recipes
+- [The client API](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/docs/client-api.md): initialize, the getters, getSource, fetch and activate, when to fetch, the interval
+- [Offline and caching](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/docs/offline-and-caching.md): What is cached, per project and user, and storage failures
+- [Error handling](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/docs/error-handling.md): Every exception fetch() throws
+- [Security model](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/docs/security.md): What clients can and cannot do, the claimed context, service_role
+- [Coming from Firebase Remote Config](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/docs/migrating-from-firebase.md): The API side by side, how to switch
 - [Example](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/example/lib/main.dart): A one-screen app that initializes, fetches and activates, and shows a value
 
 ## Package
