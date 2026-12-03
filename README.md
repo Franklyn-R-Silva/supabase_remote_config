@@ -328,7 +328,7 @@ the tests on 3.35.0, on the current stable and on beta.
 
 ## Roadmap
 
-0.1.0 is out and its
+0.1.1 is out, and the 0.1.0
 [plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1) is
 closed. What comes next is tracked in the
 [issues](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues).
