@@ -107,7 +107,7 @@ void main() {
       expect(config.getDouble('d'), 2.5);
       expect(config.getString('s'), 'remote');
       expect(config.getJson('j'), {'a': 1});
-      expect(config.getSource('s'), ValueSource.remote);
+      expect(config.getSource('s'), RemoteConfigSource.remote);
     });
 
     test('fall back to the default when the remote type is wrong', () async {
@@ -141,7 +141,8 @@ void main() {
         expect(config.getDouble('missing'), 0.0);
         expect(config.getString('s'), '');
         expect(config.getJson('missing'), isNull);
-        expect(config.getSource('s'), ValueSource.defaults);
+        expect(config.getSource('s'), RemoteConfigSource.defaults);
+        expect(config.getSource('missing'), RemoteConfigSource.none);
       },
     );
 
@@ -165,7 +166,7 @@ void main() {
 
     expect(config.getString('s'), 'remote');
     expect(config.getString('next_change_at'), '');
-    expect(config.getSource('next_change_at'), ValueSource.defaults);
+    expect(config.getSource('next_change_at'), RemoteConfigSource.none);
   });
 
   test('fetch does not change the active values until activate', () async {
@@ -174,7 +175,7 @@ void main() {
 
     await config.fetch();
     expect(config.getString('s'), 'default');
-    expect(config.getSource('s'), ValueSource.defaults);
+    expect(config.getSource('s'), RemoteConfigSource.defaults);
 
     expect(await config.activate(), isTrue);
     expect(config.getString('s'), 'remote');
@@ -209,7 +210,7 @@ void main() {
     final second = await init(defaults: {'s': 'default'});
 
     expect(second.getString('s'), 'remote');
-    expect(second.getSource('s'), ValueSource.remote);
+    expect(second.getSource('s'), RemoteConfigSource.remote);
   });
 
   test('a corrupt cache starts from the defaults', () async {

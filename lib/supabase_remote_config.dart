@@ -9,12 +9,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase/supabase.dart';
 
 /// Where the value of a key comes from.
-enum ValueSource {
-  /// The in-code default, or the type's zero value when there is none.
+enum RemoteConfigSource {
+  /// The values last activated from `remote_config_fetch` have the key.
+  remote,
+
+  /// Only the in-code defaults have the key.
   defaults,
 
-  /// The values last activated from `remote_config_fetch`.
-  remote,
+  /// Neither has the key, so the getters return the type's zero value.
+  none,
 }
 
 /// Parameters that `remote_config_fetch` resolves on Supabase, with in-code
@@ -139,10 +142,14 @@ class RemoteConfig {
     return activate();
   }
 
-  /// Where [key]'s value comes from. A remote value of the wrong type still
-  /// reports [ValueSource.remote], while the getter falls back to the default.
-  ValueSource getSource(String key) =>
-      _active.containsKey(key) ? ValueSource.remote : ValueSource.defaults;
+  /// Where [key]'s value comes from. A value of the wrong type still reports
+  /// its source, while the getter falls back to the default, then to the
+  /// type's zero value.
+  RemoteConfigSource getSource(String key) => _active.containsKey(key)
+      ? RemoteConfigSource.remote
+      : _defaults.containsKey(key)
+      ? RemoteConfigSource.defaults
+      : RemoteConfigSource.none;
 
   /// The value of [key] if it is a bool, else the default's, else `false`.
   bool getBool(String key) => _get(key, (v) => v is bool ? v : null) ?? false;
