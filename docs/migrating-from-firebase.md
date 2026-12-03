@@ -34,7 +34,7 @@ project to tables in your Supabase Postgres.
 ## Compared
 
 Firebase Remote Config is the more complete product. This package covers its
-core. What is left is A/B experiments:
+core. What it does not have is Firebase's A/B analysis:
 
 | | Firebase Remote Config | supabase_remote_config |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ core. What is left is A/B experiments:
 | Condition on platform | Yes | Yes |
 | Conditions on app version, locale, country, user, date | Yes | Yes, [rules](rules.md#rules), plus lists of users |
 | Percentage rollouts | Yes | Yes, with a [stable hash](rules.md#rollouts) |
-| A/B tests | Yes, with Firebase A/B Testing and Google Analytics | Split users with [two rollouts](recipes.md#an-ab-test); variants and exposure logging are planned ([#5](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/5)) |
+| A/B tests | Yes, with Firebase A/B Testing and Google Analytics | Variants are [rollout slices](recipes.md#an-ab-test), exposures are logged and counted per variant, [conversions are joined in SQL](experiments.md#read-the-results) |
 | Live updates | Yes, `onConfigUpdated` | Yes, `onConfigUpdated`, [opt-in](client-api.md#live-updates) |
 | Version history and rollback | Yes | Yes, [`remote_config_rollback`](history-and-rollback.md) |
 | In-code defaults | `setDefaults` | `defaults:` on `initialize` |

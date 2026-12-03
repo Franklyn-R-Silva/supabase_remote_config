@@ -49,6 +49,8 @@ keeps the getter names.
   instead of matching every device.
 - **Percentage rollouts** — a stable hash of the user, so raising 10% to 25%
   keeps everyone who was already in.
+- **A/B experiments** — variants are rollout slices of the same users, and the
+  app logs which value each user saw; a view counts users per variant.
 - **Live updates** — opt in with `onConfigUpdated`: apps fetch again when a
   config table changes, or when a time window starts or ends. No config
   travels over the socket.
@@ -234,6 +236,7 @@ function `anon` can execute. That is expected: it is the only way in.
 | [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md) | Value types, conditions and priorities, every rule, rollouts, how a value is chosen |
 | [Recipes](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/recipes.md) | A kill switch, a gradual rollout, maintenance mode and an A/B test, as SQL and Dart to copy |
 | [The client API](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md) | `initialize`, the getters, `getSource`, fetch and activate, when to fetch, the interval, live updates, testing |
+| [A/B experiments](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/experiments.md) | Variants as rollout slices, exposure logging, results per variant, retention |
 | [History and rollback](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/history-and-rollback.md) | Who changed what, `remote_config_rollback`, `history_keep`, what is not recorded |
 | [Offline and caching](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/offline-and-caching.md) | What is cached, per project and user, and what happens when storage fails |
 | [Error handling](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/error-handling.md) | Every exception `fetch()` throws, and what to do about it |
@@ -252,8 +255,8 @@ and meaning; `setDefaults` and `setConfigSettings` become arguments of
 `initialize`, and `getValue(key).source` becomes `getSource(key)`. The
 conditions move from the Firebase console to rows in your Postgres. Conditions
 on platform, version, locale, user and date, percentage rollouts, live updates
-and history with rollback are here; A/B experiments, with variants and
-exposure logging, are still to come.
+history with rollback and A/B experiments with exposure logging are all
+here.
 → [The API side by side, and how to switch](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/migrating-from-firebase.md)
 
 ## FAQ
@@ -319,9 +322,7 @@ the tests on 3.35.0, on the current stable and on beta.
 ## Roadmap
 
 Tracked in the [0.1.0 plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1).
-What is left: A/B experiments, with variants and exposure logging
-([#5](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/5)),
-and the first release
+What is left: the first release
 ([#19](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/19)).
 
 ## Contributing

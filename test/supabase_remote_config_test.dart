@@ -470,6 +470,237 @@ void main() {
     });
   }
 
+  group('experiments', () {
+    // Answers the fetch with [values] and [experiments]; the log with an
+    // error when [logFails].
+    void serve(
+      Map<String, Object?> values,
+      List<String> experiments, {
+      bool logFails = false,
+    }) {
+      respond = () => requests.last.url.path.endsWith('log_exposures')
+          ? (logFails ? throw http.ClientException('offline') : json(null))
+          : json({'values': values, 'experiments': experiments});
+    }
+
+    // The bodies of the log calls so far.
+    List<Object?> exposures() => [
+      for (final request in requests)
+        if (request.url.path.endsWith('remote_config_log_exposures'))
+          jsonDecode(request.body),
+    ];
+
+    test(
+      'reading an experiment logs its value once, with the install id',
+      () async {
+        serve({'ab': 'treatment', 'plain': 1}, ['ab']);
+        final config = await init(defaults: {'ab': 'control'});
+        await config.fetchAndActivate();
+        await pumpEventQueue();
+        expect(exposures(), isEmpty, reason: 'not read yet');
+
+        expect(config.getString('ab'), 'treatment');
+        expect(config.getString('ab'), 'treatment');
+        await pumpEventQueue();
+
+        expect(exposures(), [
+          {
+            'p_exposures': {'ab': 'treatment'},
+            'p_install_id': installId(requests.first),
+          },
+        ]);
+        expect(
+          requests.last.url.toString(),
+          'https://project.supabase.co/rest/v1/rpc/remote_config_log_exposures',
+        );
+      },
+    );
+
+    test('every getter reads, and many reads make one call', () async {
+      serve(
+        {
+          'b': true,
+          'i': 1,
+          'd': 1.5,
+          's': 'x',
+          'j': {'a': 1},
+        },
+        ['b', 'i', 'd', 's', 'j'],
+      );
+      final config = await init();
+      await config.fetchAndActivate();
+
+      config
+        ..getBool('b')
+        ..getInt('i')
+        ..getDouble('d')
+        ..getString('s')
+        ..getJson('j')
+        ..getBool('b');
+      await pumpEventQueue();
+      config.getString('s');
+      await pumpEventQueue();
+
+      expect(exposures(), [
+        {
+          'p_exposures': {
+            'b': true,
+            'i': 1,
+            'd': 1.5,
+            's': 'x',
+            'j': {'a': 1},
+          },
+          'p_install_id': installId(requests.first),
+        },
+      ]);
+    });
+
+    test('defaults and keys that are not experiments are not logged', () async {
+      // `ab` is an experiment that this device got no value for.
+      serve({'plain': 1}, ['ab']);
+      final config = await init(defaults: {'ab': 'control'});
+      config.getString('ab');
+      await config.fetchAndActivate();
+
+      expect(config.getString('ab'), 'control');
+      expect(config.getInt('plain'), 1);
+      expect(config.getInt('missing'), 0);
+      expect(config.getSource('ab'), RemoteConfigSource.defaults);
+      await pumpEventQueue();
+
+      expect(exposures(), isEmpty);
+    });
+
+    test('a value that has not been activated is not logged', () async {
+      serve({'ab': 'treatment'}, ['ab']);
+      final config = await init(defaults: {'ab': 'control'});
+      await config.fetch();
+      config.getString('ab');
+      await pumpEventQueue();
+
+      expect(exposures(), isEmpty);
+    });
+
+    test(
+      'a new active value is logged again, an unchanged one is not',
+      () async {
+        serve({'ab': 'one'}, ['ab']);
+        final config = await init();
+        await config.fetchAndActivate();
+        config.getString('ab');
+        await pumpEventQueue();
+
+        serve({'ab': 'two'}, ['ab']);
+        await config.fetch();
+        config.getString('ab');
+        await pumpEventQueue();
+        expect(exposures(), hasLength(1), reason: 'fetched, not active yet');
+
+        await config.activate();
+        config.getString('ab');
+        config.getString('ab');
+        await pumpEventQueue();
+        expect(exposures().map((e) => (e as Map)['p_exposures']).toList(), [
+          {'ab': 'one'},
+          {'ab': 'two'},
+        ]);
+
+        await config.fetchAndActivate();
+        config.getString('ab');
+        await pumpEventQueue();
+        expect(exposures(), hasLength(2), reason: 'the same value again');
+      },
+    );
+
+    test('a key that stops being an experiment is not logged', () async {
+      serve({'ab': 'one'}, ['ab']);
+      final config = await init();
+      await config.fetchAndActivate();
+      serve({'ab': 'two'}, []);
+      await config.fetchAndActivate();
+      config.getString('ab');
+      await pumpEventQueue();
+
+      expect(exposures(), isEmpty);
+    });
+
+    test('a failing log never reaches the getter', () async {
+      serve({'ab': 'one'}, ['ab'], logFails: true);
+      final config = await init();
+      await config.fetchAndActivate();
+
+      expect(config.getString('ab'), 'one');
+      await pumpEventQueue();
+      expect(exposures(), hasLength(1), reason: 'it was tried');
+      expect(config.getString('ab'), 'one');
+
+      // The next value is logged once the server answers again.
+      serve({'ab': 'two'}, ['ab']);
+      await config.fetchAndActivate();
+      config.getString('ab');
+      await pumpEventQueue();
+      expect(exposures(), hasLength(2));
+    });
+
+    test('a new instance logs from the cached experiments', () async {
+      serve({'ab': 'one'}, ['ab']);
+      await (await init()).fetchAndActivate();
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString('supabase_remote_config.active')!;
+      expect((jsonDecode(saved) as Map)['experiments'], ['ab']);
+
+      SharedPreferences.setMockInitialValues({
+        'supabase_remote_config.active': saved,
+      });
+      requests.clear();
+      respond = () => json(null);
+      final config = await init();
+      expect(config.getString('ab'), 'one');
+      await pumpEventQueue();
+
+      expect(exposures(), hasLength(1));
+    });
+
+    test('a cache from before experiments loads and logs nothing', () async {
+      SharedPreferences.setMockInitialValues({
+        'supabase_remote_config.active': jsonEncode({
+          'project': 'https://project.supabase.co/rest/v1',
+          'user': null,
+          'values': {'ab': 'one'},
+        }),
+      });
+      respond = () => json(null);
+      final config = await init();
+
+      expect(config.getString('ab'), 'one');
+      await pumpEventQueue();
+      expect(exposures(), isEmpty);
+    });
+
+    test(
+      'a cache whose experiments are not a list of keys is ignored',
+      () async {
+        for (final experiments in <Object?>[
+          'ab',
+          {'ab': true},
+          ['ab', 1],
+        ]) {
+          SharedPreferences.setMockInitialValues({
+            'supabase_remote_config.active': jsonEncode({
+              'project': 'https://project.supabase.co/rest/v1',
+              'user': null,
+              'values': {'ab': 'one'},
+              'experiments': experiments,
+            }),
+          });
+          final config = await init(defaults: {'ab': 'default'});
+
+          expect(config.getString('ab'), 'default', reason: '$experiments');
+        }
+      },
+    );
+  });
+
   group('onConfigUpdated', () {
     // The Realtime socket opens at once and answers nothing. `sent` holds
     // what the client wrote to it.

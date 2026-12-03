@@ -136,28 +136,33 @@ same condition.
 
 ## An A/B test
 
-Two `rollout` conditions with the same salt and adjacent ranges split users
-into disjoint groups. The higher priority wins, so `checkout_a` takes the
-first 10% and `checkout_b` is left with the users between 10% and 20%.
-Everyone else gets the default, the control.
+Two `rollout` conditions with the same salt and adjacent `from` and `percent`
+ranges split users into groups that never overlap: control gets the buckets
+from 0% up to 50%, treatment from 50% up to 100%. `from` is included and
+`percent` is not, so no user is in both. The ranges do not depend on priority.
+`experiment` marks the parameter, so the client logs which value each user
+sees.
 
 ```sql
-insert into remote_config_parameters (key, value_type, default_value)
-values ('checkout_variant', 'string', '"control"');
+insert into remote_config_parameters (key, value_type, default_value, experiment)
+values ('checkout_variant', 'string', '"control"', true);
 
 insert into remote_config_conditions (name, priority, rule) values
-  ('checkout_a', 51, '{"rollout": {"salt": "checkout_test", "percent": 10}}'),
-  ('checkout_b', 50, '{"rollout": {"salt": "checkout_test", "percent": 20}}');
+  ('checkout_control',   51, '{"rollout": {"salt": "checkout_test", "percent": 50}}'),
+  ('checkout_treatment', 50, '{"rollout": {"salt": "checkout_test", "from": 50, "percent": 100}}');
 
 insert into remote_config_conditional_values (parameter_key, condition_name, value_type, value) values
-  ('checkout_variant', 'checkout_a', 'string', '"a"'),
-  ('checkout_variant', 'checkout_b', 'string', '"b"');
+  ('checkout_variant', 'checkout_control',   'string', '"control"'),
+  ('checkout_variant', 'checkout_treatment', 'string', '"treatment"');
 ```
 
 ```dart
-config.getString('checkout_variant'); // 'control', 'a' or 'b'
+config.getString('checkout_variant'); // 'control' or 'treatment'
 ```
 
-Each user keeps the same group. Do not change the `salt` or the `percent`
-while the test runs, or users move between groups. Logging who saw which
-variant is in [Experiments](experiments.md).
+Each user keeps the same group. Do not change the `salt` or the ranges while
+the test runs, or users move between groups. A user with no id at all (signed
+out, and no install id sent) is in neither range and gets the default. To
+compare a variant with a smaller share, leave a gap: 0 to 10 and 10 to 20, with
+everyone else on the default. Reading the results is in
+[Experiments](experiments.md).
