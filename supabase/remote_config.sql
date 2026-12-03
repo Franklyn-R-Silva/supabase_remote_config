@@ -21,10 +21,36 @@
 --   values ('welcome_text', 'ios', 'string', '"Hello, iPhone"');
 --
 --   select remote_config_fetch('{"platform": "ios"}');
---   -- {"values": {"welcome_text": "Hello, iPhone"}}
+--   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3}
 --
 -- Value types: 'string', 'number', 'boolean' (the jsonb of that type) and
 -- 'json' (an object or an array).
+--
+-- History and rollback: a trigger on each config table writes every changed
+-- row (old and new, as jsonb) to remote_config_history, with who changed it
+-- (auth.uid(), else the database role) and when. The config version, which
+-- fetch returns, goes up by one for each transaction that changes a config
+-- table, so one transaction is one version and a version is never half
+-- applied. Concurrent writers take turns (they wait on the version row), so
+-- versions follow commit order.
+--
+--   select remote_config_rollback(41);    -- service_role only
+--
+-- restores every config table to how it was after version 41, in one
+-- transaction, and returns the new version. The rollback is itself a version
+-- (history is never rewritten, so rolling back to the version before it
+-- undoes it), and a rollback with nothing to undo returns the current
+-- version. history_keep in remote_config_settings (default 100) is how many
+-- versions stay in the history, the rest are pruned after each change;
+-- remote_config_prune_history() does it on demand, for example after lowering
+-- history_keep. A version older than that cannot be restored.
+-- Not recorded: truncate (delete instead), and the rows that were there
+-- before this script was installed (version 0 is what they were then).
+--
+-- To record another table, once it exists and has a primary key (create it
+-- after the tables it references, and name no schema but public):
+--   create trigger remote_config_history after insert or update or delete
+--     on public.<table> for each row execute function public.remote_config_record_history();
 --
 -- A rule is a jsonb object with exactly one key:
 --   {"all": [rule, ...]}                   every rule matches (an empty list matches)
@@ -147,6 +173,43 @@ grant select, insert, update, delete
   on table public.remote_config_parameters, public.remote_config_conditions,
            public.remote_config_conditional_values, public.remote_config_user_lists
   to service_role;
+
+-- =============================================================================
+-- History tables
+-- =============================================================================
+
+-- One row: the config version and the retention setting.
+create table if not exists public.remote_config_settings (
+  singleton    boolean primary key default true check (singleton),
+  version      bigint not null default 0,
+  -- The transaction that made `version`: its other changes share it.
+  version_txid bigint,
+  -- How many versions the history keeps.
+  history_keep integer not null default 100 check (history_keep >= 1)
+);
+insert into public.remote_config_settings default values on conflict do nothing;
+
+create table if not exists public.remote_config_history (
+  id         bigint generated always as identity primary key,
+  version    bigint not null,
+  table_name text not null,
+  operation  text not null check (operation in ('INSERT', 'UPDATE', 'DELETE')),
+  old_row    jsonb,
+  new_row    jsonb,
+  changed_by text not null,
+  changed_at timestamptz not null default now()
+);
+create index if not exists remote_config_history_version_idx on public.remote_config_history (version);
+
+alter table public.remote_config_settings enable row level security;
+alter table public.remote_config_history enable row level security;
+-- service_role too, then only what it needs: nobody edits the version or the
+-- history by hand, so rollback can trust them.
+revoke all on table public.remote_config_settings, public.remote_config_history
+  from public, anon, authenticated, service_role;
+revoke all on sequence public.remote_config_history_id_seq from public, anon, authenticated, service_role;
+grant select on table public.remote_config_settings, public.remote_config_history to service_role;
+grant update (history_keep) on table public.remote_config_settings to service_role;
 
 -- =============================================================================
 -- Rules
@@ -363,10 +426,10 @@ alter table public.remote_config_conditions
 -- Fetch
 -- =============================================================================
 
--- {"values": {key: value, ...}} for every parameter: the value of the
--- highest-priority matching condition that has one, else the default
--- ({"values": {}} without parameters). The map is wrapped so fields added
--- next to "values" later never collide with a parameter key.
+-- {"values": {key: value, ...}, "version": n} for every parameter: the value
+-- of the highest-priority matching condition that has one, else the default
+-- ({} without parameters), and the config version they belong to. The map is
+-- wrapped so fields added next to "values" never collide with a parameter key.
 create or replace function public.remote_config_fetch(p_context jsonb default '{}')
 returns jsonb
 language sql
@@ -380,15 +443,193 @@ as $$
       from public.remote_config_conditions c
      where public.remote_config_rule_matches(c.rule, p_context)
   )
-  select jsonb_build_object('values', coalesce(jsonb_object_agg(p.key, coalesce(
-           (select v.value
-              from public.remote_config_conditional_values v
-              join matched m on m.name = v.condition_name
-             where v.parameter_key = p.key
-             order by m.priority desc
-             limit 1),
-           p.default_value)), '{}'))
+  select jsonb_build_object(
+           'values', coalesce(jsonb_object_agg(p.key, coalesce(
+             (select v.value
+                from public.remote_config_conditional_values v
+                join matched m on m.name = v.condition_name
+               where v.parameter_key = p.key
+               order by m.priority desc
+               limit 1),
+             p.default_value)), '{}'),
+           'version', (select s.version from public.remote_config_settings s))
     from public.remote_config_parameters p;
+$$;
+
+-- =============================================================================
+-- History and rollback
+-- =============================================================================
+
+-- Deletes the history of all but the last history_keep versions and returns
+-- how many rows went. Every change runs it, so the history stays small
+-- without a scheduler; call it by hand after lowering history_keep.
+create or replace function public.remote_config_prune_history()
+returns bigint
+language sql
+security definer
+set search_path = ''
+as $$
+  with gone as (
+    delete from public.remote_config_history h
+     using public.remote_config_settings s
+     where h.version <= s.version - s.history_keep
+    returning 1)
+  select count(*) from gone
+$$;
+
+-- The trigger function: one history row per changed row. It is security
+-- definer so that nobody else needs access to the history, which makes
+-- current_user the owner here: the caller is the role setting (what PostgREST
+-- sets, kept through security definer calls), else the login role.
+create or replace function public.remote_config_record_history()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_version bigint;
+  v_who     text;
+begin
+  -- An update that changes nothing is not a version: it would make
+  -- "undo the last change" undo nothing.
+  if tg_op = 'UPDATE' and to_jsonb(old) = to_jsonb(new) then
+    return null;
+  end if;
+
+  -- The first change of a transaction makes the next version, the others
+  -- share it. This row's lock makes concurrent writers wait for each other.
+  update public.remote_config_settings
+     set version = version + case when version_txid = txid_current() then 0 else 1 end,
+         version_txid = txid_current()
+  returning version into v_version;
+
+  -- auth.uid() only exists on Supabase.
+  if to_regprocedure('auth.uid()') is not null then
+    execute 'select auth.uid()::text' into v_who;
+  end if;
+
+  insert into public.remote_config_history (version, table_name, operation, old_row, new_row, changed_by)
+  values (v_version, tg_table_name, tg_op, to_jsonb(old), to_jsonb(new),
+          coalesce(v_who, nullif(current_setting('role'), 'none'), session_user));
+  perform public.remote_config_prune_history();
+  return null;
+end;
+$$;
+
+create or replace trigger remote_config_history after insert or update or delete
+  on public.remote_config_parameters for each row execute function public.remote_config_record_history();
+create or replace trigger remote_config_history after insert or update or delete
+  on public.remote_config_conditions for each row execute function public.remote_config_record_history();
+create or replace trigger remote_config_history after insert or update or delete
+  on public.remote_config_conditional_values for each row execute function public.remote_config_record_history();
+create or replace trigger remote_config_history after insert or update or delete
+  on public.remote_config_user_lists for each row execute function public.remote_config_record_history();
+
+-- Restores the recorded tables to how they were after p_version and returns
+-- the new version (the current one if there was nothing to undo).
+--
+-- The history holds each changed row as an old and a new copy, so the net of
+-- the changes after p_version, per table, is the rows to remove (more new
+-- than old copies) and the rows to bring back (more old than new). The plan
+-- is built first, because changing the tables writes to the history. Then:
+--   1. delete the rows to remove, tables that reference others first;
+--   2. upsert the rows to bring back, tables that reference others last.
+-- A row that only changed is updated in place, not deleted and reinserted:
+-- deleting a parent would cascade to children that did not change. The
+-- exception is a table nothing references, where the row is reinserted so
+-- that a parameter's type and its conditional values can change back
+-- together. Priorities are unique at the end of each statement, so a swap
+-- restores in one upsert.
+create or replace function public.remote_config_rollback(p_version bigint)
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_current bigint;
+  v_floor   bigint;
+  v_plan    jsonb;
+  v_t       record;
+begin
+  -- Wait for transactions changing the config, and keep them out.
+  select version into v_current from public.remote_config_settings for update;
+  select coalesce(min(version) - 1, v_current) into v_floor from public.remote_config_history;
+  if p_version is null or p_version not between v_floor and v_current then
+    raise exception 'version % is not in the history (% to %)', p_version, v_floor, v_current
+      using errcode = '22023';
+  end if;
+
+  with recursive
+  net as (
+    select u.table_name, u.row_data, sum(u.n) as n
+      from (select table_name, old_row as row_data, 1 as n
+              from public.remote_config_history where version > p_version and old_row is not null
+            union all
+            select table_name, new_row, -1
+              from public.remote_config_history where version > p_version and new_row is not null) u
+     group by u.table_name, u.row_data
+    having sum(u.n) <> 0
+  ),
+  -- A table dropped since is left alone.
+  changed as (
+    select t.table_name, to_regclass(format('public.%I', t.table_name)) as rel
+      from (select distinct table_name from net) t
+     where to_regclass(format('public.%I', t.table_name)) is not null
+  ),
+  -- How many foreign keys deep a table is; the cap also ends a cycle.
+  depth as (
+    select rel, 0 as d from changed
+    union all
+    select f.conrelid, depth.d + 1
+      from depth
+      join pg_constraint f on f.contype = 'f' and f.confrelid = depth.rel and f.conrelid <> f.confrelid
+     where f.conrelid in (select rel from changed) and depth.d < 8
+  )
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'rel', c.rel::text,
+           'pk', (select string_agg(quote_ident(a.attname), ', ')
+                    from pg_index i
+                    join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any (i.indkey)
+                   where i.indrelid = c.rel and i.indisprimary),
+           'sets', (select string_agg(format('%1$I = excluded.%1$I', a.attname), ', ')
+                      from pg_attribute a
+                     where a.attrelid = c.rel and a.attnum > 0 and not a.attisdropped),
+           'leaf', not exists (select from pg_constraint r where r.contype = 'f' and r.confrelid = c.rel),
+           'remove', (select coalesce(jsonb_agg(n.row_data), '[]') from net n
+                       where n.table_name = c.table_name and n.n < 0),
+           'restore', (select coalesce(jsonb_agg(n.row_data), '[]') from net n
+                        where n.table_name = c.table_name and n.n > 0))
+         order by (select max(d.d) from depth d where d.rel = c.rel)), '[]')
+    into v_plan
+    from changed c;
+
+  if jsonb_array_length(v_plan) = 0 then
+    return v_current;
+  end if;
+
+  -- The rollback is a version of its own, even after changes in this transaction.
+  update public.remote_config_settings set version_txid = null;
+
+  for v_t in select e, ord from jsonb_array_elements(v_plan) with ordinality t(e, ord) order by ord desc loop
+    execute format(
+      'delete from %1$s where (%2$s) in (select %2$s from jsonb_populate_recordset(null::%1$s, $1))
+         and ($3 or (%2$s) not in (select %2$s from jsonb_populate_recordset(null::%1$s, $2)))',
+      v_t.e ->> 'rel', v_t.e ->> 'pk')
+      using v_t.e -> 'remove', v_t.e -> 'restore', (v_t.e ->> 'leaf')::boolean;
+  end loop;
+
+  for v_t in select e, ord from jsonb_array_elements(v_plan) with ordinality t(e, ord) order by ord loop
+    execute format(
+      'insert into %1$s select * from jsonb_populate_recordset(null::%1$s, $1)
+         on conflict (%2$s) do update set %3$s',
+      v_t.e ->> 'rel', v_t.e ->> 'pk', v_t.e ->> 'sets')
+      using v_t.e -> 'restore';
+  end loop;
+
+  return (select version from public.remote_config_settings);
+end;
 $$;
 
 -- =============================================================================
@@ -402,7 +643,10 @@ revoke all on function
   public.remote_config_parse_time(text),
   public.remote_config_rule_valid(jsonb, integer),
   public.remote_config_rule_matches(jsonb, jsonb, integer),
-  public.remote_config_fetch(jsonb)
+  public.remote_config_fetch(jsonb),
+  public.remote_config_record_history(),
+  public.remote_config_prune_history(),
+  public.remote_config_rollback(bigint)
   from public, anon, authenticated;
 
 -- service_role by name too: without default grants, the revoke from public
@@ -414,6 +658,8 @@ grant execute on function
   public.remote_config_rule_valid(jsonb, integer)
   to service_role;
 grant execute on function public.remote_config_fetch(jsonb) to anon, authenticated, service_role;
+-- Only server code may undo or prune.
+grant execute on function public.remote_config_prune_history(), public.remote_config_rollback(bigint) to service_role;
 
 -- =============================================================================
 -- Live updates
