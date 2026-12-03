@@ -17,7 +17,8 @@
 --   insert into remote_config_conditional_values (parameter_key, condition_name, value_type, value)
 --   values ('welcome_text', 'ios', 'string', '"Hello, iPhone"');
 --
---   select remote_config_fetch('{"platform": "ios"}');  -- {"welcome_text": "Hello, iPhone"}
+--   select remote_config_fetch('{"platform": "ios"}');
+--   -- {"values": {"welcome_text": "Hello, iPhone"}}
 --
 -- Value types: 'string', 'number', 'boolean' (the jsonb of that type) and
 -- 'json' (an object or an array).
@@ -120,8 +121,10 @@ $$;
 -- Fetch
 -- =============================================================================
 
--- {key: value} for every parameter: the value of the highest-priority
--- matching condition that has one, else the default.
+-- {"values": {key: value, ...}} for every parameter: the value of the
+-- highest-priority matching condition that has one, else the default
+-- ({"values": {}} without parameters). The map is wrapped so fields added
+-- next to "values" later never collide with a parameter key.
 create or replace function public.remote_config_fetch(p_context jsonb default '{}')
 returns jsonb
 language sql
@@ -135,14 +138,14 @@ as $$
       from public.remote_config_conditions c
      where public.remote_config_rule_matches(c.rule, p_context)
   )
-  select coalesce(jsonb_object_agg(p.key, coalesce(
+  select jsonb_build_object('values', coalesce(jsonb_object_agg(p.key, coalesce(
            (select v.value
               from public.remote_config_conditional_values v
               join matched m on m.name = v.condition_name
              where v.parameter_key = p.key
              order by m.priority desc
              limit 1),
-           p.default_value)), '{}')
+           p.default_value)), '{}'))
     from public.remote_config_parameters p;
 $$;
 

@@ -65,6 +65,7 @@ begin
          'RLS on every table';
   assert (select count(*) from pg_policies where tablename like 'remote\_config\_%') = 0,
          'no policies';
+  assert public.remote_config_fetch() = '{"values": {}}', 'no parameters yet: an empty values object';
 end
 $$;
 
@@ -98,7 +99,7 @@ insert into public.remote_config_conditional_values (parameter_key, condition_na
 \echo '== nothing matches: every parameter gets its default'
 do $$
 declare
-  v_defaults jsonb := '{"welcome_text": "Hello", "max_items": 10, "new_ui": false, "theme": {"color": "blue"}}';
+  v_defaults jsonb := '{"values": {"welcome_text": "Hello", "max_items": 10, "new_ui": false, "theme": {"color": "blue"}}}';
 begin
   assert public.remote_config_fetch('{"platform": "web"}') = v_defaults, 'web gets the defaults';
   assert public.remote_config_fetch() = v_defaults, 'no context gets the defaults';
@@ -112,14 +113,14 @@ $$;
 do $$
 begin
   assert public.remote_config_fetch('{"platform": "android"}')
-           = '{"welcome_text": "Hello, Android", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}',
+           = '{"values": {"welcome_text": "Hello, Android", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}}',
          'android: its own condition beats mobile, and mobile still gives max_items';
   assert public.remote_config_fetch('{"platform": "ios"}')
-           = '{"welcome_text": "Hello, mobile", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}',
+           = '{"values": {"welcome_text": "Hello, mobile", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}}',
          'ios matches mobile only';
 
   update public.remote_config_conditions set priority = 1 where name = 'android';
-  assert public.remote_config_fetch('{"platform": "android"}') ->> 'welcome_text' = 'Hello, mobile',
+  assert public.remote_config_fetch('{"platform": "android"}') -> 'values' ->> 'welcome_text' = 'Hello, mobile',
          'below mobile now, android loses to it';
   update public.remote_config_conditions set priority = 10 where name = 'android';
 end
@@ -128,7 +129,7 @@ $$;
 \echo '== an unknown operator never matches, even with the highest priority'
 do $$
 begin
-  assert public.remote_config_fetch('{"platform": "android", "app_version": "9.9.9"}') -> 'new_ui' = 'false',
+  assert public.remote_config_fetch('{"platform": "android", "app_version": "9.9.9"}') -> 'values' -> 'new_ui' = 'false',
          'new_ui keeps its default';
 end
 $$;
@@ -243,7 +244,7 @@ begin
     perform test.expect_error($q$update public.remote_config_parameters set default_value = '"x"'$q$, '42501');
     perform test.expect_error($q$delete from public.remote_config_conditional_values$q$, '42501');
     perform test.expect_error($q$select public.remote_config_rule_matches('{}', '{}')$q$, '42501');
-    assert public.remote_config_fetch('{"platform": "android"}') ->> 'welcome_text' = 'Hello, Android',
+    assert public.remote_config_fetch('{"platform": "android"}') -> 'values' ->> 'welcome_text' = 'Hello, Android',
            format('%s fetches the resolved values', v_role);
     perform test.act_as('postgres');
   end loop;
