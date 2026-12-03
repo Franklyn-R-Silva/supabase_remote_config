@@ -97,6 +97,7 @@ void main() {
           'platform': 'android',
           'app_version': '1.2.3',
           'locale': 'pt-BR',
+          'install_id': isA<String>(),
         },
       });
       expect(
@@ -105,6 +106,48 @@ void main() {
       );
     },
   );
+
+  String installId(http.Request request) =>
+      (jsonDecode(request.body) as Map)['p_context']['install_id'] as String;
+
+  test('sends an install id of 128 random bits in the context', () async {
+    respond = () => values({});
+    final config = await init();
+    await config.fetch();
+    await config.fetch();
+
+    expect(installId(requests.first), matches(RegExp(r'^[0-9a-f]{32}$')));
+    expect(installId(requests.last), installId(requests.first));
+  });
+
+  test('the install id survives a restart', () async {
+    respond = () => values({});
+    await (await init()).fetch();
+    final prefs = await SharedPreferences.getInstance();
+    SharedPreferences.setMockInitialValues({
+      'supabase_remote_config.install_id': prefs.getString(
+        'supabase_remote_config.install_id',
+      )!,
+    });
+    await (await init()).fetch();
+
+    expect(installId(requests.last), installId(requests.first));
+    SharedPreferences.setMockInitialValues({});
+    await (await init()).fetch();
+    expect(installId(requests.last), isNot(installId(requests.first)));
+  });
+
+  test('an unreadable store still sends one install id per run', () async {
+    SharedPreferences.resetStatic();
+    SharedPreferencesStorePlatform.instance = _FailingStore(reads: true);
+    respond = () => values({});
+    final config = await init();
+    await config.fetch();
+    await config.fetch();
+
+    expect(installId(requests.first), matches(RegExp(r'^[0-9a-f]{32}$')));
+    expect(installId(requests.last), installId(requests.first));
+  });
 
   group('getters', () {
     test('return the remote value when its type fits', () async {

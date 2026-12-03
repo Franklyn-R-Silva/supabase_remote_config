@@ -70,13 +70,11 @@ change the active values by accident.
 in memory:
 
 ```json
-{"platform": "android", "app_version": "1.4.0", "locale": "pt-BR"}
+{"platform": "android", "app_version": "1.4.0", "locale": "pt-BR", "install_id": "9f2c…"}
 ```
 
-Rules only read `platform` today. The app version and locale are sent
-already, so the conditions in
-[#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3) can
-use them without a new client.
+`install_id` is 128 random bits, made once and kept in `shared_preferences`;
+[rollouts](rules.md#rollouts) use it when nobody is signed in.
 
 `activate()` makes the fetched values the active ones. The two are apart so
 the app decides when values change: a screen does not switch texts or
