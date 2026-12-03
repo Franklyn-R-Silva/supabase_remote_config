@@ -1,22 +1,31 @@
 -- Tests for supabase/remote_config.sql on a plain Postgres. Run it with
--- tool/test_sql.sh. The first part stands in for what a Supabase project
--- already has; it is not part of what users install.
+-- tool/test_sql.sh, which runs it twice, each time in a new database: with
+-- default_grants on, then off. The first part stands in for what a Supabase
+-- project already has; it is not part of what users install.
 
 set client_min_messages = warning;
+\echo '== default grants:' :default_grants
 
 -- =============================================================================
 -- Supabase stand-ins
 -- =============================================================================
 
+-- Roles belong to the cluster: the second pass finds them already there.
+select not exists (select from pg_roles where rolname = 'anon') as create_roles \gset
+\if :create_roles
 create role anon nologin;
 create role authenticated nologin;
 create role service_role nologin bypassrls;
+\endif
 
--- What a Supabase project grants on new objects in public, so the script's
--- revokes are really exercised.
+-- What an older Supabase project grants on new objects in public, so the
+-- script's revokes are really exercised. New projects grant nothing, so the
+-- pass without them exercises the script's own grants.
+\if :default_grants
 alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
 alter default privileges in schema public grant all on functions to anon, authenticated, service_role;
 alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
+\endif
 
 -- =============================================================================
 -- Helpers
@@ -45,12 +54,24 @@ begin
 end
 $$;
 
+-- {"platform": {"in": ["android"]}} inside p_levels nested all.
+create function test.nested_rule(p_levels integer) returns jsonb language sql as $$
+  select (repeat('{"all": [', p_levels) || '{"platform": {"in": ["android"]}}' || repeat(']}', p_levels))::jsonb
+$$;
+
 -- =============================================================================
 -- The script, twice
 -- =============================================================================
 
-\echo '== install the script, then install it again'
+\echo '== install the script, then again over what an older install left'
 \ir ../remote_config.sql
+-- The rule function before p_depth, and the priority constraint before it was
+-- deferrable.
+create function public.remote_config_rule_matches(p_rule jsonb, p_context jsonb) returns boolean
+  language sql as 'select false';
+alter table public.remote_config_conditions
+  drop constraint remote_config_conditions_priority_key,
+  add constraint remote_config_conditions_priority_key unique (priority);
 \ir ../remote_config.sql
 
 do $$
@@ -65,6 +86,7 @@ begin
          'RLS on every table';
   assert (select count(*) from pg_policies where tablename like 'remote\_config\_%') = 0,
          'no policies';
+  assert public.remote_config_fetch() = '{"values": {}}', 'no parameters yet: an empty values object';
 end
 $$;
 
@@ -98,7 +120,7 @@ insert into public.remote_config_conditional_values (parameter_key, condition_na
 \echo '== nothing matches: every parameter gets its default'
 do $$
 declare
-  v_defaults jsonb := '{"welcome_text": "Hello", "max_items": 10, "new_ui": false, "theme": {"color": "blue"}}';
+  v_defaults jsonb := '{"values": {"welcome_text": "Hello", "max_items": 10, "new_ui": false, "theme": {"color": "blue"}}}';
 begin
   assert public.remote_config_fetch('{"platform": "web"}') = v_defaults, 'web gets the defaults';
   assert public.remote_config_fetch() = v_defaults, 'no context gets the defaults';
@@ -112,23 +134,27 @@ $$;
 do $$
 begin
   assert public.remote_config_fetch('{"platform": "android"}')
-           = '{"welcome_text": "Hello, Android", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}',
+           = '{"values": {"welcome_text": "Hello, Android", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}}',
          'android: its own condition beats mobile, and mobile still gives max_items';
   assert public.remote_config_fetch('{"platform": "ios"}')
-           = '{"welcome_text": "Hello, mobile", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}',
+           = '{"values": {"welcome_text": "Hello, mobile", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}}',
          'ios matches mobile only';
 
-  update public.remote_config_conditions set priority = 1 where name = 'android';
-  assert public.remote_config_fetch('{"platform": "android"}') ->> 'welcome_text' = 'Hello, mobile',
-         'below mobile now, android loses to it';
-  update public.remote_config_conditions set priority = 10 where name = 'android';
+  -- A swap: priority is unique at the end of the statement, not row by row.
+  update public.remote_config_conditions set priority = case name when 'android' then 5 else 10 end
+   where name in ('android', 'mobile');
+  assert public.remote_config_fetch('{"platform": "android"}') -> 'values' ->> 'welcome_text' = 'Hello, mobile',
+         'swapped below mobile, android loses to it';
+  update public.remote_config_conditions set priority = case name when 'android' then 10 else 5 end
+   where name in ('android', 'mobile');
+  perform test.expect_error($q$update public.remote_config_conditions set priority = 5 where name = 'android'$q$, '23505');
 end
 $$;
 
 \echo '== an unknown operator never matches, even with the highest priority'
 do $$
 begin
-  assert public.remote_config_fetch('{"platform": "android", "app_version": "9.9.9"}') -> 'new_ui' = 'false',
+  assert public.remote_config_fetch('{"platform": "android", "app_version": "9.9.9"}') -> 'values' -> 'new_ui' = 'false',
          'new_ui keeps its default';
 end
 $$;
@@ -183,6 +209,24 @@ begin
   assert not public.remote_config_rule_matches(null, v_ctx), 'sql null';
   assert not public.remote_config_rule_matches(v_android, '{}'), 'no platform in the context';
   assert not public.remote_config_rule_matches(v_android, null), 'no context';
+end
+$$;
+
+\echo '== a rule nested too deep is false, and fails only its own condition'
+do $$
+declare
+  v_ctx jsonb := '{"platform": "android"}';
+begin
+  assert public.remote_config_rule_matches(test.nested_rule(32), v_ctx), '32 levels';
+  assert not public.remote_config_rule_matches(test.nested_rule(33), v_ctx), '33 levels';
+  assert not public.remote_config_rule_matches(test.nested_rule(1000), v_ctx), '1000 levels, no stack overflow';
+
+  insert into public.remote_config_conditions (name, priority, rule) values ('deep', 30, test.nested_rule(1000));
+  insert into public.remote_config_conditional_values (parameter_key, condition_name, value_type, value)
+    values ('welcome_text', 'deep', 'string', '"Hello, deep"');
+  assert public.remote_config_fetch(v_ctx) -> 'values' ->> 'welcome_text' = 'Hello, Android',
+         'the deep condition is false, the others still match';
+  delete from public.remote_config_conditions where name = 'deep';
 end
 $$;
 
@@ -243,10 +287,30 @@ begin
     perform test.expect_error($q$update public.remote_config_parameters set default_value = '"x"'$q$, '42501');
     perform test.expect_error($q$delete from public.remote_config_conditional_values$q$, '42501');
     perform test.expect_error($q$select public.remote_config_rule_matches('{}', '{}')$q$, '42501');
-    assert public.remote_config_fetch('{"platform": "android"}') ->> 'welcome_text' = 'Hello, Android',
+    assert public.remote_config_fetch('{"platform": "android"}') -> 'values' ->> 'welcome_text' = 'Hello, Android',
            format('%s fetches the resolved values', v_role);
     perform test.act_as('postgres');
   end loop;
+end
+$$;
+
+\echo '== service_role reads and writes the tables, and fetches'
+do $$
+begin
+  perform test.act_as('service_role');
+  perform from public.remote_config_parameters, public.remote_config_conditions, public.remote_config_conditional_values;
+  insert into public.remote_config_parameters (key, value_type, default_value) values ('server', 'string', '"a"');
+  insert into public.remote_config_conditions (name, priority, rule) values ('server', 99, '{"all": []}');
+  insert into public.remote_config_conditional_values (parameter_key, condition_name, value_type, value)
+    values ('server', 'server', 'string', '"b"');
+  update public.remote_config_parameters set description = 'Server' where key = 'server';
+  update public.remote_config_conditions set priority = 98 where name = 'server';
+  update public.remote_config_conditional_values set value = '"c"' where condition_name = 'server';
+  assert public.remote_config_fetch() -> 'values' ->> 'server' = 'c', 'service_role fetches';
+  delete from public.remote_config_conditional_values where condition_name = 'server';
+  delete from public.remote_config_conditions where name = 'server';
+  delete from public.remote_config_parameters where key = 'server';
+  perform test.act_as('postgres');
 end
 $$;
 
