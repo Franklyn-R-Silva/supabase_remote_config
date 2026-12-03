@@ -94,7 +94,7 @@ class RemoteConfig {
     }
     return RemoteConfig._(
       client,
-      defaults,
+      _frozen(defaults),
       appVersion,
       minimumFetchInterval,
       fetchTimeout,
@@ -112,9 +112,23 @@ class RemoteConfig {
           'values': final Map<String, Object?> values,
         }
             when project == client.rest.url && user == _userOf(client) =>
-          values,
+          _frozen(values),
         _ => null,
       };
+
+  /// A read-only deep copy, so callers cannot change the active values or
+  /// the defaults through what [getJson] returns or the map they passed.
+  static Map<String, Object?> _frozen(Map<Object?, Object?> map) =>
+      Map<String, Object?>.unmodifiable({
+        for (final MapEntry(:key, :value) in map.entries)
+          key as String: _freeze(value),
+      });
+
+  static Object? _freeze(Object? value) => switch (value) {
+    Map() => _frozen(value),
+    List() => List<Object?>.unmodifiable(value.map(_freeze)),
+    _ => value,
+  };
 
   /// The signed-in user's id; null when signed out, or for a client built
   /// with `accessToken`, which has no `auth`.
@@ -174,7 +188,7 @@ class RemoteConfig {
     if (_userOf(_client) != user) return _fetch();
     // Keys beside `values` are metadata, never parameters.
     _fetched = switch (response) {
-      {'values': final Map<String, Object?> values} => values,
+      {'values': final Map<String, Object?> values} => _frozen(values),
       _ => throw FormatException(
         'remote_config_fetch did not return {"values": {...}}',
         response,
@@ -232,17 +246,22 @@ class RemoteConfig {
   bool getBool(String key) => _get(key, (v) => v is bool ? v : null) ?? false;
 
   /// The value of [key] if it is a whole number, else the default's, else `0`.
-  /// A fraction such as `2.5` falls back instead of being truncated.
+  /// A fraction such as `2.5` falls back instead of being truncated, and so
+  /// does a number beyond ±(2^53 - 1), which web and native read differently.
   int getInt(String key) =>
       _get(
         key,
         (v) => switch (v) {
-          int i => i,
-          double d when d.isFinite && d == d.truncateToDouble() => d.toInt(),
+          int i when -_maxSafeInt <= i && i <= _maxSafeInt => i,
+          double d when d.abs() <= _maxSafeInt && d == d.truncateToDouble() =>
+            d.toInt(),
           _ => null,
         },
       ) ??
       0;
+
+  // The largest integer a JavaScript number holds exactly.
+  static const _maxSafeInt = 9007199254740991;
 
   /// The value of [key] if it is a number, else the default's, else `0.0`.
   double getDouble(String key) =>
@@ -253,7 +272,7 @@ class RemoteConfig {
       _get(key, (v) => v is String ? v : null) ?? '';
 
   /// The value of [key] if it is a JSON object or array (a `Map` or a `List`),
-  /// else the default's, else `null`.
+  /// else the default's, else `null`. It is read-only.
   Object? getJson(String key) =>
       _get(key, (v) => v is Map || v is List ? v : null);
 

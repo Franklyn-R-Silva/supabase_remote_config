@@ -162,6 +162,49 @@ void main() {
       },
     );
 
+    test('hand out values the caller cannot change', () async {
+      final defaults = {
+        's': 'default',
+        'list': [1],
+      };
+      respond = () => values({
+        'j': {'a': 1},
+      });
+      final config = await init(defaults: defaults);
+      await config.fetchAndActivate();
+
+      expect(
+        () => (config.getJson('j')! as Map)['a'] = 2,
+        throwsUnsupportedError,
+      );
+      expect(
+        () => (config.getJson('list')! as List).add(2),
+        throwsUnsupportedError,
+      );
+      defaults['s'] = 'changed later';
+      expect(config.getString('s'), 'default');
+
+      final restarted = await init();
+      expect(
+        () => (restarted.getJson('j')! as Map)['a'] = 2,
+        throwsUnsupportedError,
+        reason: 'values read from the cache too',
+      );
+    });
+
+    test('getInt falls back past 2^53, where web and native differ', () async {
+      respond = () => http.Response(
+        '{"values": {"big": 100000000000000000000, "neg": -9007199254740993}}',
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+      final config = await init(defaults: {'big': 1, 'neg': 2});
+      await config.fetchAndActivate();
+
+      expect(config.getInt('big'), 1);
+      expect(config.getInt('neg'), 2);
+    });
+
     test('convert between whole numbers and doubles', () async {
       respond = () => values({'whole': 10.0, 'int': 3});
       final config = await init();
