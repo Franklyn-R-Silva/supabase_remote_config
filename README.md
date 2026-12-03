@@ -1,680 +1,302 @@
-# supabase_remote_config
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/screenshots/banner.png" alt="supabase_remote_config" width="860">
+</h1>
 
-[![pub package](https://img.shields.io/pub/v/supabase_remote_config.svg)](https://pub.dev/packages/supabase_remote_config)
-[![pub points](https://img.shields.io/pub/points/supabase_remote_config?label=pub%20points&color=brightgreen)](https://pub.dev/packages/supabase_remote_config/score)
-[![likes](https://img.shields.io/pub/likes/supabase_remote_config)](https://pub.dev/packages/supabase_remote_config/score)
-[![CI](https://github.com/Franklyn-R-Silva/supabase_remote_config/actions/workflows/ci.yaml/badge.svg)](https://github.com/Franklyn-R-Silva/supabase_remote_config/actions/workflows/ci.yaml)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Franklyn-R-Silva/supabase_remote_config/badge)](https://scorecard.dev/viewer/?uri=github.com/Franklyn-R-Silva/supabase_remote_config)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/LICENSE)
-![Platforms](https://img.shields.io/badge/platforms-android%20%7C%20ios%20%7C%20web%20%7C%20windows%20%7C%20macos%20%7C%20linux-4F46E5)
+<p align="center">
+  <a href="https://pub.dev/packages/supabase_remote_config"><img src="https://img.shields.io/pub/v/supabase_remote_config" alt="pub version"></a>
+  <a href="https://pub.dev/packages/supabase_remote_config/score"><img src="https://img.shields.io/pub/points/supabase_remote_config?label=pub%20points&color=brightgreen" alt="pub points"></a>
+  <a href="https://pub.dev/packages/supabase_remote_config/score"><img src="https://img.shields.io/pub/likes/supabase_remote_config" alt="likes"></a>
+  <a href="https://flutter.dev"><img src="https://img.shields.io/badge/Flutter-%3E%3D3.35.0-blue" alt="Flutter SDK"></a>
+  <a href="https://github.com/Franklyn-R-Silva/supabase_remote_config/actions/workflows/ci.yaml"><img src="https://github.com/Franklyn-R-Silva/supabase_remote_config/actions/workflows/ci.yaml/badge.svg" alt="CI"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/Franklyn-R-Silva/supabase_remote_config"><img src="https://api.scorecard.dev/projects/github.com/Franklyn-R-Silva/supabase_remote_config/badge" alt="OpenSSF Scorecard"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+</p>
 
-**Remote Config and feature flags for Flutter, kept in your Supabase
-Postgres.** The database picks each device's values, so targeting rules never
-reach the app. The app reads them through typed getters with in-code
-defaults, and starts offline with the values it activated last time.
+**Remote Config and feature flags for Flutter, kept in your Supabase Postgres:
+the database picks each device's values, the app reads them through typed
+getters, and starts offline with the values it activated last.**
 
-> **0.1.0 is the first release.** It targets by platform. Conditions on app
-> version, locale, user and date, percentage rollouts, A/B tests and live
-> updates are on the [roadmap](#roadmap).
+```sh
+flutter pub add supabase_remote_config
+```
 
----
+Firebase Remote Config's model — in-code defaults, conditions resolved on the
+server, fetch then activate — in the database you already run, with no Firebase
+project next to Supabase.
+[Switching](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/migrating-from-firebase.md)
+keeps the getter names.
 
-## Why
-
-Firebase Remote Config is the usual way to change an app without shipping a
-release: turn a feature off, change a text, tune a limit. In an app whose
-backend is Supabase, it means a Firebase project and its SDK next to
-Supabase, and Google Analytics as well for audiences and A/B tests, only to
-read a few values.
-
-`supabase_remote_config` keeps Firebase's model (in-code defaults,
-conditions resolved on the server, fetch then activate) in the database you
-already run. Parameters are rows in your Postgres: they are in your backups,
-they can ship in a migration, and you query them with the same SQL as the
-rest of your data. See the
-[full comparison](#compared-with-firebase-remote-config).
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#targeting">Targeting</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="https://github.com/Franklyn-R-Silva/supabase_remote_config/tree/main/docs">Documentation</a> ·
+  <a href="https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/CHANGELOG.md">Changelog</a>
+</p>
 
 ## Features
 
 - **Values in your own Postgres** — three tables, edited in Supabase Studio or
-  with SQL.
+  with SQL. They are in your backups, they ship in a migration, and you query
+  them like the rest of your data.
 - **Resolved on the server** — the app makes one call,
   `remote_config_fetch(context)`, and gets back only its own values. The rules
-  stay in the database.
-- **Conditions by platform**, with priorities. A rule the database does not
-  understand never matches.
+  never reach the device.
+- **Conditions with priorities** — a rule the database does not understand
+  never matches, instead of matching every device.
 - **Fetch, then activate** — like Firebase, so values change when the app
   decides, not in the middle of a screen.
-- **Typed getters that never throw** — a missing value or one of the wrong
-  type falls back to the in-code default.
+- **Typed getters that never throw** — a missing value or one of the wrong type
+  falls back to the in-code default.
 - **Starts offline** — the last activated values are cached on disk, per
   Supabase project and signed-in user.
 - **Bounded network use** — a minimum fetch interval, a timeout, and
   overlapping fetches that share one request.
-- **Locked down** — row level security on, no policies, and the fetch
-  function is the only thing a client can call.
-- **Small** — depends on [`supabase`](https://pub.dev/packages/supabase) (the
-  pure Dart client) and
-  [`shared_preferences`](https://pub.dev/packages/shared_preferences). Runs
-  on all six Flutter platforms.
-
-## Contents
-
-- [How it works](#how-it-works)
-- [Install](#install)
-- [Database setup](#database-setup)
-- [Quick start](#quick-start)
-- [Parameters, conditions and rules](#parameters-conditions-and-rules)
-- [Client API](#client-api)
-- [Fetch and activate](#fetch-and-activate)
-- [Offline and caching](#offline-and-caching)
-- [Error handling](#error-handling)
-- [Security model](#security-model)
-- [Compared with Firebase Remote Config](#compared-with-firebase-remote-config)
-- [FAQ](#faq)
-- [Roadmap](#roadmap)
-- [Contributing](#contributing)
-
-## How it works
-
-1. Parameters, conditions and conditional values live in three Postgres
-   tables. You edit them in Supabase Studio or with SQL. Clients cannot read
-   or write them.
-2. The app calls `RemoteConfig.initialize` with its in-code defaults. It
-   loads the values activated last time from disk and does not touch the
-   network, so the app starts at once, online or not.
-3. `fetch()` calls one function, `remote_config_fetch(context)`, with the
-   device's platform, app version and locale. Postgres evaluates the
-   conditions and returns only the resolved values.
-4. `activate()` makes those values the active ones and caches them on disk.
-   The getters read the active values and fall back to the defaults.
-
-## Install
-
-```bash
-flutter pub add supabase_remote_config
-```
-
-```dart
-import 'package:supabase_remote_config/supabase_remote_config.dart';
-```
-
-Requires Flutter 3.35 or newer. The client needs a `SupabaseClient`: in a
-[`supabase_flutter`](https://pub.dev/packages/supabase_flutter) app, that is
-`Supabase.instance.client`.
-
-## Database setup
-
-The database side is one SQL file,
-[`supabase/remote_config.sql`](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/supabase/remote_config.sql).
-Run it once per Supabase project, either way below. It is re-runnable:
-running it again creates what is missing, replaces the functions and keeps
-your rows.
-
-Take the file from the release you installed: in the link and the command
-below, replace `main` with its tag, such as `v0.1.0`.
-
-**In the SQL editor.** Open the SQL editor in Supabase Studio, paste the whole
-file and run it.
-
-**As a Supabase CLI migration.** `supabase migration new` writes what it reads
-on stdin into the new migration file:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/supabase/remote_config.sql \
-  | supabase migration new remote_config
-supabase db push           # the linked project
-supabase migration up      # or the local database
-```
-
-Check it worked in the SQL editor. With no parameters yet, the result is
-empty:
-
-```sql
-select remote_config_fetch('{}');
--- {"values": {}}
-```
-
-What the file creates:
-
-| Object | What it is |
-| --- | --- |
-| `remote_config_parameters` | One row per parameter: `key`, `value_type`, `default_value` (jsonb) and `description`. |
-| `remote_config_conditions` | One row per condition: `name`, `priority` (unique, higher wins) and `rule` (jsonb). |
-| `remote_config_conditional_values` | The value a parameter takes when a condition matches. |
-| `remote_config_rule_matches(rule, context)` | Evaluates one rule. Only the database can call it. |
-| `remote_config_fetch(context)` | Resolves every parameter for a context. The only object clients can call. |
-
-To upgrade, run the file of the new version again, as a new migration.
+- **Locked down** — row level security on with no policies; the fetch function
+  is the only thing a client can call.
 
 ## Quick start
 
-**1. Add a parameter.** In the SQL editor (or Studio's Table Editor):
+```sh
+flutter pub add supabase_remote_config
+```
+
+### In the database
+
+Run
+[`supabase/remote_config.sql`](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/supabase/remote_config.sql)
+once per Supabase project, in the SQL editor or as a migration
+([how](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/getting-started.md#database-setup)).
+It is re-runnable. Then add a parameter:
 
 ```sql
 insert into remote_config_parameters (key, value_type, default_value, description)
 values ('welcome_text', 'string', '"Hello from Supabase"', 'Home screen title');
 ```
 
-`default_value` is jsonb, so a string keeps its double quotes inside the SQL
-quotes: `'"Hello from Supabase"'`.
-
-**2. Read it in the app.**
+### In the app
 
 ```dart
-import 'package:flutter/widgets.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:supabase_remote_config/supabase_remote_config.dart';
+final config = await RemoteConfig.initialize(
+  Supabase.instance.client,
+  appVersion: '1.4.0', // from package_info_plus or your build config
+  defaults: {'welcome_text': 'Hello', 'max_items': 20, 'new_checkout': false},
+);
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  await Supabase.initialize(
-    url: 'https://<project-ref>.supabase.co',
-    anonKey: '<anon-key>',
-  );
-
-  final config = await RemoteConfig.initialize(
-    Supabase.instance.client,
-    appVersion: '1.4.0', // from package_info_plus or your build config
-    defaults: {
-      'welcome_text': 'Hello',
-      'max_items': 20,
-      'new_checkout': false,
-    },
-  );
-
-  try {
-    await config.fetchAndActivate();
-  } catch (_) {
-    // Offline, or the call failed: the app runs on the values it activated
-    // last time, or on the defaults.
-  }
-
-  runApp(MyApp(config: config));
+try {
+  await config.fetchAndActivate();
+} catch (_) {
+  // Offline, or the call failed: the app runs on the values it activated
+  // last time, or on the defaults.
 }
-```
 
-Then, anywhere you have `config`:
-
-```dart
 config.getString('welcome_text'); // 'Hello from Supabase'
 config.getInt('max_items');       // 20: no such parameter, so the default
-config.getBool('new_checkout');   // false
 ```
 
-That is the whole setup. A runnable version is in
-[`example/`](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/example/lib/main.dart);
-its
-[README](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/example/README.md)
-shows how to point it at your project.
+`initialize` never touches the network, and the getters never throw. Then pick
+[when to fetch](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md#when-to-fetch)
+and add [conditions](#targeting). A runnable app is in
+[`example/`](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/example/lib/main.dart).
 
-## Parameters, conditions and rules
+## Why supabase_remote_config?
 
-A parameter has a default. A condition is a rule with a priority. A
-conditional value is what a parameter becomes when a condition matches.
+Changing an app without shipping a release — turning a feature off, fixing a
+text, tuning a limit — needs values that live outside the app. In an app whose
+backend is Supabase, the usual answer is a Firebase project and its SDK next to
+it, plus Google Analytics for audiences, only to read a few values.
+`supabase_remote_config` keeps Firebase's model in the Postgres you already run.
 
-### Parameters
+| | Without it | What `supabase_remote_config` adds |
+|---|---|---|
+| A config table the app reads | Every client downloads every row, targeting rules included, and filters on the device | Postgres resolves the values; each client sees only its own |
+| Firebase Remote Config | A second backend, its console and SDK, beside Supabase | The same model in your database, edited in Studio, shipped in migrations |
+| Values hard-coded in the app | A store release to change one | A row update, picked up on the next fetch |
 
-| `value_type` | `default_value` examples | Read with |
-| --- | --- | --- |
-| `string` | `'"Hello"'` | `getString` |
-| `number` | `'20'`, `'0.5'` | `getInt`, `getDouble` |
-| `boolean` | `'true'` | `getBool` |
-| `json` | `'{"color": "blue"}'`, `'[1, 2, 3]'` | `getJson` |
+### When something else is enough
 
-A check constraint refuses a value that does not fit the type, JSON `null`
-included, so a typo is caught when you save it and not on the device.
+| You want | Enough on its own | `supabase_remote_config` adds |
+|---|---|---|
+| One global on/off switch | A one-row table with a `select` policy | Typed defaults, an offline cache, values per platform, fetch then activate |
+| Remote Config in an app that already runs on Firebase | [`firebase_remote_config`](https://pub.dev/packages/firebase_remote_config) | The config in your Postgres, next to your data |
+| A force-update screen | [`app_version_gate_supabase`](https://pub.dev/packages/app_version_gate_supabase), [`update_checker_plus`](https://pub.dev/packages/update_checker_plus) | Only the rule (a `min_app_version` parameter), not the screen |
 
-### Conditions
+## Usage
+
+```dart
+final config = await RemoteConfig.initialize(client, appVersion: '1.4.0', defaults: {...});
+
+await config.fetchAndActivate();    // or fetch() now and activate() later
+config.getBool('new_checkout');     // getBool, getInt, getDouble, getString, getJson
+config.getSource('new_checkout');   // RemoteConfigSource.remote, .defaults or .none
+```
+
+`fetch()` keeps the values aside and `activate()` makes them the active ones,
+so a screen never changes under the user's finger; both `activate()` and
+`fetchAndActivate()` return whether anything changed. `RemoteConfig` is a plain
+class, not a singleton: keep the instance and pass it where you need it.
+→ [The client API](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md)
+
+## Targeting
+
+A parameter has a default. A condition is a rule with a priority. A conditional
+value is what a parameter becomes when its condition matches; the
+highest-priority match wins.
 
 ```sql
 insert into remote_config_conditions (name, priority, rule)
 values ('mobile', 10, '{"platform": {"in": ["android", "ios"]}}');
-```
 
-`priority` is unique, so two matching conditions never tie: the higher one
-wins.
-
-### Rules
-
-A rule is a jsonb object with exactly one key:
-
-| Rule | Matches when |
-| --- | --- |
-| `{"platform": {"in": ["android", "ios"]}}` | the device's platform is one of the strings |
-| `{"all": [rule, ...]}` | every rule in the list matches; `{"all": []}` matches every device |
-| `{"any": [rule, ...]}` | at least one rule matches; `{"any": []}` never matches |
-| anything else | never |
-
-These three are all there is today. App version, locale, user and date come
-with [#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3).
-
-Anything else is false on purpose: an unknown operator, an extra key, a
-wrong shape or a missing context. A rule this version does not understand
-never matches, instead of matching every device. The cost is that a typo
-fails quietly, so test a rule before you rely on it:
-
-```sql
-select remote_config_rule_matches('{"platform": {"in": ["ios"]}}', '{"platform": "ios"}');
--- true
-```
-
-The client sends `platform` as `android`, `ios`, `macos`, `windows`, `linux`
-or `web`. On the web it is always `web`, whatever the operating system.
-
-### Conditional values
-
-```sql
 insert into remote_config_conditional_values (parameter_key, condition_name, value_type, value)
 values ('welcome_text', 'mobile', 'string', '"Hello from your phone"');
-```
 
-`value_type` repeats the parameter's type, so a plain check constraint can
-see it; a wrong one is a foreign key error. Deleting a parameter or a
-condition deletes its conditional values.
-
-### How a value is chosen
-
-For each parameter, `remote_config_fetch` takes the value of the
-highest-priority matching condition that has one, else the default:
-
-```sql
 select remote_config_fetch('{"platform": "ios"}');
 -- {"values": {"welcome_text": "Hello from your phone"}}
-
-select remote_config_fetch('{"platform": "web"}');
--- {"values": {"welcome_text": "Hello from Supabase"}}
 ```
 
-### Examples
+| Rule | Matches when |
+|---|---|
+| `{"platform": {"in": ["android", "ios"]}}` | The device's platform is one of the strings |
+| `{"all": [rule, ...]}` | Every rule in the list matches |
+| `{"any": [rule, ...]}` | At least one rule in the list matches |
+| Anything else | Never: an unknown operator, a wrong shape or a missing context fails closed |
 
-**A kill switch.** A boolean that defaults to on; set it to `false` to turn
-the feature off. Apps pick it up on their next fetch (live updates are
-[#7](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/7)).
+A check constraint keeps every value to its parameter's type (`string`,
+`number`, `boolean` or `json`), so a typo is caught when you save it, not on the
+device. → [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md),
+with recipes for a kill switch, a per-platform switch and a maintenance banner.
 
-```sql
-insert into remote_config_parameters (key, value_type, default_value)
-values ('payments_enabled', 'boolean', 'true');
+## Configuration
 
-update remote_config_parameters set default_value = 'false'
- where key = 'payments_enabled';
-```
+Everything is an argument of `RemoteConfig.initialize`:
 
-**Off on one platform only.** Keep the default and override it where the bug
-is:
+| Argument | Default | What it does |
+|---|---|---|
+| `client` | *required* | The `SupabaseClient` that calls `remote_config_fetch`; its project and signed-in user pick the cache |
+| `appVersion` | *required* | Sent to the database as `app_version` |
+| `defaults` | `{}` | In-code values, used until a fetched value of the right type is active |
+| `minimumFetchInterval` | 1 hour | `fetch()` does nothing while the last successful fetch is younger; a sign-in as another user skips it |
+| `fetchTimeout` | 60 seconds | `fetch()` gives up with a `TimeoutException` after this long |
 
-```sql
-insert into remote_config_conditions (name, priority, rule)
-values ('android', 20, '{"platform": {"in": ["android"]}}');
+→ [Offline and caching](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/offline-and-caching.md) ·
+[Error handling](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/error-handling.md)
 
-insert into remote_config_conditional_values (parameter_key, condition_name, value_type, value)
-values ('payments_enabled', 'android', 'boolean', 'false');
-```
+## Security
 
-**A maintenance banner.** A `json` parameter carries several fields at once:
-
-```sql
-insert into remote_config_parameters (key, value_type, default_value)
-values ('maintenance', 'json', '{"active": false, "message": ""}');
-```
-
-```dart
-if (config.getJson('maintenance')
-    case {'active': true, 'message': final String message}) {
-  showBanner(message);
-}
-```
-
-## Client API
-
-### RemoteConfig.initialize
-
-```dart
-final config = await RemoteConfig.initialize(
-  Supabase.instance.client,
-  appVersion: '1.4.0',
-  defaults: {'welcome_text': 'Hello'},
-  minimumFetchInterval: const Duration(hours: 1),
-  fetchTimeout: const Duration(seconds: 60),
-);
-```
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `client` | `SupabaseClient` | *required* | The client that calls `remote_config_fetch`. Its project and signed-in user decide which cache is used. |
-| `appVersion` | `String` | *required* | Sent to the database as `app_version`. From `package_info_plus` or your build config. |
-| `defaults` | `Map<String, Object?>` | `{}` | In-code values, used until a fetched value of the right type is active. |
-| `minimumFetchInterval` | `Duration` | 1 hour | `fetch()` does nothing while the last successful fetch is younger. |
-| `fetchTimeout` | `Duration` | 60 seconds | `fetch()` gives up and throws a `TimeoutException` after this long. |
-
-`initialize` reads the disk cache and never touches the network.
-`RemoteConfig` is a plain class, not a singleton: keep the instance it
-returns and pass it where you need it.
-
-### RemoteConfig
-
-| Member | Returns | Description |
-| --- | --- | --- |
-| `fetch()` | `Future<void>` | Fetches this device's values and keeps them aside. See [Fetch and activate](#fetch-and-activate). |
-| `activate()` | `Future<bool>` | Makes the fetched values the active ones and caches them. Returns whether the active values changed. |
-| `fetchAndActivate()` | `Future<bool>` | `fetch()`, then `activate()`. Returns whether the active values changed. |
-| `getBool(key)` | `bool` | See [Getters](#getters). |
-| `getInt(key)` | `int` | |
-| `getDouble(key)` | `double` | |
-| `getString(key)` | `String` | |
-| `getJson(key)` | `Object?` | |
-| `getSource(key)` | `RemoteConfigSource` | Where `key`'s value comes from. |
-
-### Getters
-
-Each getter returns the active value if it has the right type, else the
-in-code default if that has the right type, else a zero value. They never
-throw: a value someone changed in the database must not crash an app that
-was built for the old one.
-
-| Getter | Takes | Zero value |
-| --- | --- | --- |
-| `getBool` | a JSON boolean | `false` |
-| `getInt` | a whole number, `20` or `20.0`; a fraction such as `2.5` falls back instead of being truncated | `0` |
-| `getDouble` | any number; `20` becomes `20.0` | `0.0` |
-| `getString` | a JSON string; a number is not converted | `''` |
-| `getJson` | a JSON object or array, as an unmodifiable `Map` or `List` | `null` |
-
-`getJson` hands out unmodifiable values, so code that reads a value cannot
-change the active values by accident.
-
-### RemoteConfigSource
-
-| Value | Meaning |
-| --- | --- |
-| `RemoteConfigSource.remote` | The key is in the activated values. |
-| `RemoteConfigSource.defaults` | The key is only in the in-code defaults. |
-| `RemoteConfigSource.none` | Neither has it, so the getters return the zero value. |
-
-## Fetch and activate
-
-`fetch()` calls `remote_config_fetch` with this context and keeps the result
-in memory:
-
-```json
-{"platform": "android", "app_version": "1.4.0", "locale": "pt-BR"}
-```
-
-Rules only read `platform` today. The app version and locale are sent
-already, so the conditions in
-[#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3) can
-use them without a new client.
-
-`activate()` makes the fetched values the active ones. The two are apart so
-the app decides when values change: a screen does not switch texts or
-features while someone is using it. `fetchAndActivate()` does both, for
-when that does not matter.
-
-Fetched values that were never activated stay in memory only. The next
-launch starts from the last activated ones.
-
-### When to fetch
-
-**Before `runApp`**, as in the [quick start](#quick-start). The first frame
-has fresh values, and the start waits for the network. That wait is at most
-`fetchTimeout`, so lower it when you fetch here:
-
-```dart
-final config = await RemoteConfig.initialize(
-  Supabase.instance.client,
-  appVersion: '1.4.0',
-  fetchTimeout: const Duration(seconds: 5),
-);
-```
-
-**In the background.** The app starts at once on the cached values, and
-picks up new ones when they arrive:
-
-```dart
-Future<void> refreshConfig() async {
-  try {
-    if (await config.fetchAndActivate()) {
-      // New values are active: rebuild what reads them (setState, a
-      // ChangeNotifier, your state management).
-    }
-  } catch (_) {
-    // Keep the active values.
-  }
-}
-```
-
-Calling it again when the app comes back to the foreground (for example
-with `AppLifecycleListener(onResume: refreshConfig)`) costs at most one
-request per `minimumFetchInterval`.
-
-### The fetch interval
-
-`fetch()` does nothing while the last successful fetch is younger than
-`minimumFetchInterval` (1 hour by default), so calling it often is cheap.
-
-- The interval lives in memory: the first fetch after launch always goes
-  out, and a new app version never waits for an old one's interval.
-- A failed fetch does not start it.
-- After a sign-in as another user, `fetch()` goes out even inside the
-  interval.
-- Calls that overlap share one request, so a fetch at startup and one on
-  resume do not both go out.
-
-## Offline and caching
-
-- `initialize` loads the values activated last time from disk
-  (`shared_preferences`), so the app starts with them offline. On the very
-  first launch there are none, and the getters use the defaults.
-- Only activated values are cached, and only resolved values: the rules
-  never reach the device, not even its disk.
-- The cache belongs to one Supabase project and one signed-in user. Values
-  cached for another project (a debug environment switcher, white-label
-  builds) or another user are never shown. No rule reads the user today, but
-  user conditions
-  ([#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3))
-  and rollouts
-  ([#4](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/4))
-  will, and the cache is ready for them.
-- Storage errors never escape. If the store cannot be read, `initialize`
-  starts from the defaults. If a write fails, `activate()` still makes the
-  values active and returns `true`; they are just not cached for the next
-  launch.
-- `shared_preferences` is not encrypted, which is one more reason values
-  must not be secret (see [Security model](#security-model)).
-
-## Error handling
-
-The getters, `initialize` and `activate()` do not throw. `fetch()` (and so
-`fetchAndActivate()`) does, and a failed fetch never changes the active
-values, so catching the error is all you need to do:
-
-| Exception | When |
-| --- | --- |
-| `TimeoutException` | No answer within `fetchTimeout`. |
-| A network error | Offline, DNS or TLS failures: what the HTTP client throws, usually `ClientException` from `package:http`. |
-| `AuthException` | The session expired and could not be refreshed, for example offline. |
-| `PostgrestException` | The database refused the call. Code `PGRST202` means `remote_config_fetch` does not exist: run the SQL file. |
-| `FormatException` | The response is not what this client expects. Run the SQL file of the package version you installed. |
-
-Catch them all when any failure means "keep going". Catch some by type when
-you want to log them:
-
-```dart
-import 'dart:async';
-
-import 'package:flutter/foundation.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:supabase_remote_config/supabase_remote_config.dart';
-
-Future<void> refreshConfig(RemoteConfig config) async {
-  try {
-    await config.fetchAndActivate();
-  } on TimeoutException {
-    // Slow network: try again later.
-  } on PostgrestException catch (error) {
-    // A setup problem, not a network one.
-    debugPrint('remote_config_fetch failed: ${error.code} ${error.message}');
-  } catch (_) {
-    // Offline, or a session that could not be refreshed.
-  }
-}
-```
-
-## Security model
-
-What clients can and cannot do, with the anon or authenticated key:
-
-- **They cannot read or write the tables.** Row level security is on with no
+- Clients **cannot read or write the tables**: row level security is on with no
   policies, and `anon` and `authenticated` have no privileges on them.
-- **They cannot evaluate rules directly.** `remote_config_rule_matches` is
-  revoked from them.
-- **They can call `remote_config_fetch`**, and get the resolved values for
-  the context they send. Nothing else.
+- They **can call `remote_config_fetch`**, a `security definer` function that
+  returns the resolved values for the context they send. Nothing else.
+- **The context is claimed by the client.** Anyone with your anon key can ask
+  for any platform, so treat every value as public and never gate anything
+  sensitive on a condition.
+- `service_role` has full access, for seeding scripts, CI and edge functions.
 
-`remote_config_fetch` is a `security definer` function: it runs as its owner
-so it can read the tables the caller cannot. Supabase's Security Advisor
-flags it as a security definer function that `anon` can execute. That is
-expected: it is the only way in, its only input is the context, and it
-returns only values. It runs with an empty `search_path`, so objects a
-caller creates cannot stand in for the ones it reads.
+Supabase's Security Advisor flags `remote_config_fetch` as a security definer
+function `anon` can execute. That is expected: it is the only way in.
+→ [Security model](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/security.md)
 
-**The context is claimed by the client.** Platform, app version and locale
-come from the device, and anyone with your anon key, which ships inside
-the app, can call the function with any context. So:
+## Documentation
 
-- Treat every value as public. Never put a secret, an API key or a private
-  URL in a parameter.
-- Never gate anything sensitive on a condition. A platform condition decides
-  which value a device gets; it does not stop anyone from asking for the
-  other value. Enforce access with row level security on the data itself.
-- A client can try contexts one by one and compare the values. That reveals
-  values, never the rules.
+| | |
+|---|---|
+| [Getting started](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/getting-started.md) | Installing, running the SQL in the SQL editor or as a migration, the first parameter |
+| [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md) | Value types, conditions and priorities, the rule format, how a value is chosen, recipes |
+| [The client API](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md) | `initialize`, the getters, `getSource`, fetch and activate, when to fetch, the interval |
+| [Offline and caching](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/offline-and-caching.md) | What is cached, per project and user, and what happens when storage fails |
+| [Error handling](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/error-handling.md) | Every exception `fetch()` throws, and what to do about it |
+| [Security model](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/security.md) | What clients can and cannot do, the claimed context, `service_role` |
+| [Coming from Firebase Remote Config](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/migrating-from-firebase.md) | The API side by side, how to switch |
 
-The only thing the server can trust is the signed-in user in the JWT, and no
-rule reads it yet.
+**With an AI assistant:** point the agent at
+[`llms.txt`](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/llms.txt),
+an index of these pages, so it answers from the current API instead of
+guessing.
 
-**`service_role` has full access** to the tables and the function, for
-server-side scripts: seeding, CI, edge functions. Its key bypasses row level
-security, so it must never ship in an app.
+## Coming from Firebase Remote Config
 
-Report a vulnerability privately, as
-[SECURITY.md](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/SECURITY.md)
-explains, not in a public issue.
-
-## Compared with Firebase Remote Config
-
-Firebase Remote Config is the more complete product today. This package
-covers its core and plans the rest:
-
-| | Firebase Remote Config | supabase_remote_config |
-| --- | --- | --- |
-| Where the config lives | A Firebase project | Tables in your Supabase Postgres |
-| Where you edit it | The Firebase console | Supabase Studio, SQL or a migration |
-| Conditions resolved on the server | Yes | Yes, in `remote_config_fetch` |
-| Condition on platform | Yes | Yes |
-| Conditions on app version, locale, user, date | Yes | Planned ([#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3)) |
-| Percentage rollouts | Yes | Planned ([#4](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/4)) |
-| A/B tests | Yes, with Firebase A/B Testing and Google Analytics | Planned ([#5](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/5)) |
-| Live updates | Yes, `onConfigUpdated` | Planned ([#7](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/7)) |
-| Version history and rollback | Yes | Planned after 0.1.0 ([#13](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/13)) |
-| In-code defaults | `setDefaults` | `defaults:` on `initialize` |
-| Fetch, then activate | Yes | Yes |
-| Last activated values offline | Yes | Yes, per project and user |
-| Default minimum fetch interval | 12 hours | 1 hour |
-| Default fetch timeout | 60 seconds | 60 seconds |
-| Value source | `ValueSource`: `valueRemote`, `valueDefault`, `valueStatic` | `RemoteConfigSource`: `remote`, `defaults`, `none` |
-
-`RemoteConfigSource` has its own name so an app moving from Firebase can
-import both packages in one file without a clash.
-
-Choose this package when your app already runs on Supabase and targeting by
-platform is enough for now, or when you want the config in your own
-database. Choose Firebase when you need rollouts, experiments or live
-updates today.
+`fetch`, `activate`, `fetchAndActivate` and the typed getters keep their names
+and meaning; `setDefaults` and `setConfigSettings` become arguments of
+`initialize`, and `getValue(key).source` becomes `getSource(key)`. The
+conditions move from the Firebase console to rows in your Postgres.
+→ [The API side by side, and how to switch](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/migrating-from-firebase.md)
 
 ## FAQ
 
-**Do I need `supabase_flutter`?** No. `initialize` takes a `SupabaseClient`
-from [`supabase`](https://pub.dev/packages/supabase), the pure Dart client.
-In a `supabase_flutter` app, `Supabase.instance.client` is that same class,
-so pass it as it is.
+### Do I need `supabase_flutter`?
 
-**Which Flutter versions does it support?** Flutter 3.35 and newer. CI runs
-the tests on 3.35.0, on the current stable and on beta.
+No. `initialize` takes a `SupabaseClient` from
+[`supabase`](https://pub.dev/packages/supabase), the pure Dart client. In a
+`supabase_flutter` app, `Supabase.instance.client` is that same class, so pass
+it as it is.
 
-**I changed a value and the app still shows the old one.** The app has to
-fetch and then activate, and `fetch()` goes out at most once per
-`minimumFetchInterval` (the first fetch after launch always does). While
-you develop, drop the interval:
+### I changed a value and the app still shows the old one
+
+The app has to fetch and then activate, and `fetch()` goes out at most once per
+`minimumFetchInterval` (the first fetch after launch always does). While you
+develop, drop the interval:
 
 ```dart
-// kDebugMode is in package:flutter/foundation.dart.
 minimumFetchInterval: kDebugMode ? Duration.zero : const Duration(hours: 1),
 ```
 
-**Why does a getter return the default when the database has a value?** The
-value is not active yet, or it has another type than the getter asks for:
+### Why does a getter return the default when the database has a value?
+
+The value is not active yet, or it has another type than the getter asks for:
 `getInt` on a string, or on `2.5`. The database keeps each value to its
-parameter's type, so the second happens when a type changed after the app
-was built.
+parameter's type, so the second happens when a type changed after the app was
+built.
 
-**Can users read my targeting rules?** No. Clients can only call
-`remote_config_fetch`, which returns values. See
-[Security model](#security-model).
+### Can users read my targeting rules?
 
-**Can a value hold a secret?** No. Anyone with your anon key can fetch the
-values for any context. Treat them as public.
+No. Clients can only call `remote_config_fetch`, which returns values. They can
+try contexts one by one and compare the values, which reveals values, never the
+rules.
 
-**What happens when I delete a parameter?** The next `activate()` drops it
-from the active values, and the getters return the default again.
+### Can a value hold a secret?
 
-**Can it force users to update?** It delivers the rule, not the screen: a
-`min_app_version` string parameter and a version check in the app cover it.
+No. Anyone with your anon key can fetch the values for any context, and the
+cache on the device is not encrypted. Treat every value as public.
 
-**Is there an admin UI?** No. Supabase Studio is the editor: the Table
-Editor for rows, the SQL editor for anything else.
+### Can it force users to update?
 
-**How do I test widgets that read flags?** A testing fake is planned
-([#11](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/11)).
-Until then, read the flags through a small class of your own that tests can
-replace.
+It delivers the rule, not the screen: a `min_app_version` string parameter and
+a version check in the app cover it.
+
+### Is there an admin UI?
+
+Supabase Studio is the editor: the Table Editor for rows, the SQL editor for
+anything else.
+
+### Which Flutter versions does it support?
+
+Flutter 3.35 and newer, on Android, iOS, web, Windows, macOS and Linux. CI runs
+the tests on 3.35.0, on the current stable and on beta.
 
 ## Roadmap
 
-The [0.1.0 plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1)
-tracks the work. None of this is available yet:
-
-- **Conditions by app version, locale, user and date** —
-  [#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3).
-- **Percentage rollouts** with a stable hash, so the same users stay in as
-  the percentage grows —
-  [#4](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/4).
-- **A/B experiments** with weighted variants and exposure logging —
-  [#5](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/5).
-- **Live updates over Realtime**, so a kill switch reaches running apps in
-  seconds —
-  [#7](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/7).
-- **A refresh when a time window starts or ends**, so a launch-day flag
-  turns on on time —
-  [#10](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/10).
-- **A testing fake** for apps that read flags —
-  [#11](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/11).
-- After 0.1.0: **config history and rollback** —
-  [#13](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/13).
+Tracked in the [0.1.0 plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1):
+conditions on app version, locale, user and date
+([#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3)),
+percentage rollouts ([#4](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/4)),
+A/B experiments ([#5](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/5)),
+live updates over Realtime ([#7](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/7)),
+a refresh when a time window starts or ends ([#10](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/10)),
+a testing fake ([#11](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/11)),
+and config history with rollback ([#13](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/13)).
 
 ## Contributing
 
-Issues, questions and pull requests are welcome, and none of them has to be
-perfect.
-[CONTRIBUTING.md](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/CONTRIBUTING.md)
-gets you from clone to a passing Dart and SQL test run in five minutes;
-issues labelled
-[`good first issue`](https://github.com/Franklyn-R-Silva/supabase_remote_config/labels/good%20first%20issue)
-are a good place to start. Questions go to
-[issues](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/new/choose),
-and a blank one is fine. Please follow the
-[Code of Conduct](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/CODE_OF_CONDUCT.md).
+Pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the dev
+setup, the Dart and SQL tests and the commit format.
+Start with a
+[`good first issue`](https://github.com/Franklyn-R-Silva/supabase_remote_config/labels/good%20first%20issue);
+questions go to
+[issues](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/new/choose).
+[Code of Conduct](CODE_OF_CONDUCT.md) · [Security Policy](SECURITY.md) ·
+[Changelog](CHANGELOG.md)
 
 ## License
 
-[MIT](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/LICENSE) © Franklyn R. Silva
+[MIT](LICENSE) © Franklyn R. Silva
