@@ -52,12 +52,27 @@ create table if not exists public.remote_config_parameters (
 );
 
 -- Higher priority wins when several conditions match. Unique, so the order is
--- never a tie.
+-- never a tie, and checked at the end of each statement, not row by row, so
+-- one update can shift or swap priorities.
 create table if not exists public.remote_config_conditions (
   name     text primary key,
-  priority integer not null unique,
+  priority integer not null unique deferrable initially immediate,
   rule     jsonb not null
 );
+
+-- Installs from before it was deferrable keep their constraint above.
+do $$
+begin
+  if exists (select from pg_constraint
+              where conrelid = 'public.remote_config_conditions'::regclass
+                and conname = 'remote_config_conditions_priority_key'
+                and not condeferrable) then
+    alter table public.remote_config_conditions
+      drop constraint remote_config_conditions_priority_key,
+      add constraint remote_config_conditions_priority_key unique (priority) deferrable initially immediate;
+  end if;
+end
+$$;
 
 -- value_type repeats the parameter's type so a plain check can see it. The
 -- foreign key keeps the two equal, and cascades a type change of the

@@ -65,9 +65,13 @@ $$;
 
 \echo '== install the script, then again over what an older install left'
 \ir ../remote_config.sql
--- The rule function before p_depth.
+-- The rule function before p_depth, and the priority constraint before it was
+-- deferrable.
 create function public.remote_config_rule_matches(p_rule jsonb, p_context jsonb) returns boolean
   language sql as 'select false';
+alter table public.remote_config_conditions
+  drop constraint remote_config_conditions_priority_key,
+  add constraint remote_config_conditions_priority_key unique (priority);
 \ir ../remote_config.sql
 
 do $$
@@ -136,10 +140,14 @@ begin
            = '{"values": {"welcome_text": "Hello, mobile", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}}',
          'ios matches mobile only';
 
-  update public.remote_config_conditions set priority = 1 where name = 'android';
+  -- A swap: priority is unique at the end of the statement, not row by row.
+  update public.remote_config_conditions set priority = case name when 'android' then 5 else 10 end
+   where name in ('android', 'mobile');
   assert public.remote_config_fetch('{"platform": "android"}') -> 'values' ->> 'welcome_text' = 'Hello, mobile',
-         'below mobile now, android loses to it';
-  update public.remote_config_conditions set priority = 10 where name = 'android';
+         'swapped below mobile, android loses to it';
+  update public.remote_config_conditions set priority = case name when 'android' then 10 else 5 end
+   where name in ('android', 'mobile');
+  perform test.expect_error($q$update public.remote_config_conditions set priority = 5 where name = 'android'$q$, '23505');
 end
 $$;
 
