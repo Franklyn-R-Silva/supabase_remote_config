@@ -43,11 +43,12 @@ empty:
 
 ```sql
 select remote_config_fetch('{}');
--- {"values": {}, "version": 0, "next_change_at": null}
+-- {"values": {}, "version": 0, "experiments": [], "next_change_at": null}
 ```
 
-`version` is the config version, which goes up with every change, and
-`next_change_at` is the next moment a time condition changes the values.
+`version` is the config version, which goes up with every change,
+`experiments` lists the parameters that are [A/B experiments](experiments.md),
+and `next_change_at` is the next moment a time condition changes the values.
 
 What the file creates:
 
@@ -60,7 +61,10 @@ What the file creates:
 | `remote_config_settings`, `remote_config_history` | The config version, how much history to keep, and every change to the tables above. See [History and rollback](history-and-rollback.md). |
 | `remote_config_rule_matches(rule, context)` | Evaluates one rule. Only the database can call it. |
 | `remote_config_rollback(version)`, `remote_config_prune_history()` | Restore an earlier version, and trim the history. `service_role` only. |
-| `remote_config_fetch(context)` | Resolves every parameter for a context. The only object clients can call. |
+| `remote_config_exposures`, `remote_config_experiment_results` | Which user or install saw which value of an experiment, and a view that counts them. `service_role` only. See [Experiments](experiments.md). |
+| `remote_config_prune_exposures()` | Deletes old exposures. `service_role` only. |
+| `remote_config_log_exposures(exposures, install_id)` | Records the values an app showed for experiments. With `remote_config_fetch`, the only objects clients can call. |
+| `remote_config_fetch(context)` | Resolves every parameter for a context. |
 
 It also installs the triggers that record the history, and, where Supabase
 Realtime exists, the ones that send the signal for

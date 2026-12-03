@@ -67,8 +67,9 @@ keeps the getter names.
   overlapping fetches that share one request.
 - **A fake for your tests** — `FakeRemoteConfig`, in memory, with no network
   and no disk.
-- **Locked down** — row level security on with no policies; the fetch function
-  is the only thing a client can call.
+- **Locked down** — row level security on with no policies; a client can call
+  `remote_config_fetch`, and `remote_config_log_exposures` for experiments, and
+  nothing else.
 
 ## Quick start
 
@@ -173,7 +174,7 @@ insert into remote_config_conditional_values (parameter_key, condition_name, val
 values ('welcome_text', 'mobile', 'string', '"Hello from your phone"');
 
 select remote_config_fetch('{"platform": "ios"}');
--- {"values": {"welcome_text": "Hello from your phone"}, "version": 3, "next_change_at": null}
+-- {"values": {"welcome_text": "Hello from your phone"}, "version": 3, "experiments": [], "next_change_at": null}
 ```
 
 | Rule | Matches when |
@@ -217,7 +218,9 @@ Everything is an argument of `RemoteConfig.initialize`:
 - Clients **cannot read or write the tables**: row level security is on with no
   policies, and `anon` and `authenticated` have no privileges on them.
 - They **can call `remote_config_fetch`**, a `security definer` function that
-  returns the resolved values for the context they send. Nothing else.
+  returns the resolved values for the context they send.
+- They **can call `remote_config_log_exposures`**, which only records which
+  value of an experiment a user saw. Nothing else.
 - **The context is claimed by the client.** Anyone with your anon key can ask
   for any platform, version or locale, so treat every value as public and never
   gate anything sensitive on a condition. The user rules read the JWT and `time`
@@ -226,7 +229,8 @@ Everything is an argument of `RemoteConfig.initialize`:
   It is also the only role that can read the history and roll back.
 
 Supabase's Security Advisor flags `remote_config_fetch` as a security definer
-function `anon` can execute. That is expected: it is the only way in.
+function `anon` can execute. That is expected: it is how the app reads its
+values.
 → [Security model](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/security.md)
 
 ## Documentation
@@ -291,9 +295,9 @@ built.
 
 ### Can users read my targeting rules?
 
-No. Clients can only call `remote_config_fetch`, which returns values. They can
-try contexts one by one and compare the values, which reveals values, never the
-rules.
+No. What a client can call is `remote_config_fetch`, which returns values, and
+`remote_config_log_exposures`, which only records. They can try contexts one by
+one and compare the values, which reveals values, never the rules.
 
 ### Can a value hold a secret?
 
@@ -324,9 +328,10 @@ the tests on 3.35.0, on the current stable and on beta.
 
 ## Roadmap
 
-Tracked in the [0.1.0 plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1).
-What is left: the first release
-([#19](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/19)).
+0.1.0 is out and its
+[plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1) is
+closed. What comes next is tracked in the
+[issues](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues).
 
 ## Contributing
 
