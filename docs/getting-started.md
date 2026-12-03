@@ -38,13 +38,16 @@ supabase db push           # the linked project
 supabase migration up      # or the local database
 ```
 
-Check it worked in the SQL editor. With no parameters yet, the result is
+Check it worked in the SQL editor. With no parameters yet, the values are
 empty:
 
 ```sql
 select remote_config_fetch('{}');
--- {"values": {}}
+-- {"values": {}, "version": 0, "next_change_at": null}
 ```
+
+`version` is the config version, which goes up with every change, and
+`next_change_at` is the next moment a time condition changes the values.
 
 What the file creates:
 
@@ -53,8 +56,15 @@ What the file creates:
 | `remote_config_parameters` | One row per parameter: `key`, `value_type`, `default_value` (jsonb) and `description`. |
 | `remote_config_conditions` | One row per condition: `name`, `priority` (unique, higher wins) and `rule` (jsonb). |
 | `remote_config_conditional_values` | The value a parameter takes when a condition matches. |
+| `remote_config_user_lists` | One row per list and user, for the `user_list` rule. |
+| `remote_config_settings`, `remote_config_history` | The config version, how much history to keep, and every change to the tables above. See [History and rollback](history-and-rollback.md). |
 | `remote_config_rule_matches(rule, context)` | Evaluates one rule. Only the database can call it. |
+| `remote_config_rollback(version)`, `remote_config_prune_history()` | Restore an earlier version, and trim the history. `service_role` only. |
 | `remote_config_fetch(context)` | Resolves every parameter for a context. The only object clients can call. |
+
+It also installs the triggers that record the history, and, where Supabase
+Realtime exists, the ones that send the signal for
+[live updates](client-api.md#live-updates).
 
 To upgrade, run the file of the new version again, as a new migration.
 

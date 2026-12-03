@@ -2,7 +2,7 @@
 
 The model is the same: in-code defaults, conditions resolved on the server,
 fetch then activate. What moves is where the config lives: from a Firebase
-project to three tables in your Supabase Postgres.
+project to tables in your Supabase Postgres.
 
 ## The API, side by side
 
@@ -29,12 +29,12 @@ project to three tables in your Supabase Postgres.
 3. Replace `getValue(key).source` with `getSource(key)`. The getters keep
    their names.
 4. Recreate the conditions you rely on as rows with a priority: the
-   [rules](rules.md) page lists what a condition can target today.
+   [rules](rules.md) page lists what a condition can target.
 
 ## Compared
 
-Firebase Remote Config is the more complete product today. This package
-covers its core and plans the rest:
+Firebase Remote Config is the more complete product. This package covers its
+core. What it does not have is Firebase's A/B analysis:
 
 | | Firebase Remote Config | supabase_remote_config |
 | --- | --- | --- |
@@ -42,11 +42,11 @@ covers its core and plans the rest:
 | Where you edit it | The Firebase console | Supabase Studio, SQL or a migration |
 | Conditions resolved on the server | Yes | Yes, in `remote_config_fetch` |
 | Condition on platform | Yes | Yes |
-| Conditions on app version, locale, user, date | Yes | Planned ([#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3)) |
-| Percentage rollouts | Yes | Planned ([#4](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/4)) |
-| A/B tests | Yes, with Firebase A/B Testing and Google Analytics | Planned ([#5](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/5)) |
-| Live updates | Yes, `onConfigUpdated` | Planned ([#7](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/7)) |
-| Version history and rollback | Yes | Planned after 0.1.0 ([#13](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/13)) |
+| Conditions on app version, locale, country, user, date | Yes | Yes, [rules](rules.md#rules), plus lists of users |
+| Percentage rollouts | Yes | Yes, with a [stable hash](rules.md#rollouts) |
+| A/B tests | Yes, with Firebase A/B Testing and Google Analytics | Variants are [rollout slices](recipes.md#an-ab-test), exposures are logged and counted per variant, [conversions are joined in SQL](experiments.md#read-the-results) |
+| Live updates | Yes, `onConfigUpdated` | Yes, `onConfigUpdated`, [opt-in](client-api.md#live-updates) |
+| Version history and rollback | Yes | Yes, [`remote_config_rollback`](history-and-rollback.md) |
 | In-code defaults | `setDefaults` | `defaults:` on `initialize` |
 | Fetch, then activate | Yes | Yes |
 | Last activated values offline | Yes | Yes, per project and user |
@@ -57,7 +57,6 @@ covers its core and plans the rest:
 `RemoteConfigSource` has its own name so an app moving from Firebase can
 import both packages in one file without a clash.
 
-Choose this package when your app already runs on Supabase and targeting by
-platform is enough for now, or when you want the config in your own
-database. Choose Firebase when you need rollouts, experiments or live
-updates today.
+Choose this package when your app already runs on Supabase, or when you want
+the config in your own database. Choose Firebase when you need A/B
+experiments with their analysis built in today.
