@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+
+- Experiments: an exposure is logged once per value and user, not once per value for the run. A user who signs in, or signs in as another user, is logged for the same variant, and a value fetched for the previous user is no longer logged for the new one (#62).
+- Experiments: exposures are sent in calls of at most 50, the most `remote_config_log_exposures` takes. An app that read more in one turn had the whole call refused and lost (#63).
+- A second `RemoteConfig.initialize` in the same run keeps the install id when the store cannot be read, so rollouts and exposures do not change user in the middle of a run (#64).
+- Live updates: the channel's first successful join refetches when an earlier join failed or timed out, as every later join does, so a change made while the app started offline is not missed (#65).
+
 ## 0.1.0
 
 - `supabase/remote_config.sql`: tables for parameters, conditions and conditional values, and `remote_config_fetch(context)`, which resolves every parameter on the server and returns only the values, as `{"values": {key: value}}` (#2).

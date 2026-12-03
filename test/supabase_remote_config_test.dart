@@ -149,6 +149,19 @@ void main() {
     expect(installId(requests.last), installId(requests.first));
   });
 
+  test(
+    'a second initialize keeps the install id of an unreadable store',
+    () async {
+      SharedPreferences.resetStatic();
+      SharedPreferencesStorePlatform.instance = _FailingStore(reads: true);
+      respond = () => values({});
+      await (await init()).fetch();
+      await (await init()).fetch();
+
+      expect(installId(requests.last), installId(requests.first));
+    },
+  );
+
   group('getters', () {
     test('return the remote value when its type fits', () async {
       respond = () => values({
@@ -624,6 +637,70 @@ void main() {
       expect(exposures(), isEmpty);
     });
 
+    test('a user who signs in is logged, also for the same value', () async {
+      final authed = newClient();
+      addTearDown(authed.dispose);
+      serve({'ab': 'treatment'}, ['ab']);
+      final config = await init(on: authed);
+      await config.fetchAndActivate();
+      config.getString('ab');
+      await pumpEventQueue();
+      expect(exposures(), hasLength(1), reason: 'the signed-out user');
+
+      await signIn(authed, 'user-b');
+      await config.fetchAndActivate();
+      config.getString('ab');
+      await pumpEventQueue();
+      expect(exposures(), hasLength(2), reason: 'b sees the same value');
+      expect(requests.last.headers['Authorization'], 'Bearer token-user-b');
+
+      await signIn(authed, 'user-c');
+      await config.fetchAndActivate();
+      config.getString('ab');
+      await pumpEventQueue();
+      expect(exposures(), hasLength(3), reason: 'so does c');
+    });
+
+    test('a value fetched for the previous user is not logged for the next, '
+        'who has not been fetched for yet', () async {
+      final authed = newClient();
+      addTearDown(authed.dispose);
+      serve({'ab': 'treatment'}, ['ab']);
+      final config = await init(on: authed);
+      await config.fetchAndActivate();
+      await signIn(authed, 'user-b');
+
+      config.getString('ab');
+      await pumpEventQueue();
+      expect(exposures(), isEmpty, reason: 'the signed-out user\'s value');
+
+      await config.fetchAndActivate();
+      config.getString('ab');
+      await pumpEventQueue();
+      expect(exposures(), hasLength(1), reason: 'b\'s value, once fetched');
+    });
+
+    test(
+      'a call carries at most 50 experiments, all of them are sent',
+      () async {
+        final keys = [for (var i = 0; i < 120; i++) 'key$i'];
+        serve({for (final key in keys) key: 'v'}, keys);
+        final config = await init();
+        await config.fetchAndActivate();
+        keys.forEach(config.getString);
+        await pumpEventQueue();
+
+        final calls = [
+          for (final call in exposures()) (call as Map)['p_exposures'] as Map,
+        ];
+        expect(
+          calls.map((call) => call.length),
+          everyElement(lessThanOrEqualTo(50)),
+        );
+        expect({for (final call in calls) ...call.keys}, keys.toSet());
+      },
+    );
+
     test('a failing log never reaches the getter', () async {
       serve({'ab': 'one'}, ['ab'], logFails: true);
       final config = await init();
@@ -714,7 +791,7 @@ void main() {
     });
     // With [answer], the socket replies "ok" to everything, like a server
     // that lets the client join.
-    SupabaseClient newLiveClient({bool answer = false}) {
+    SupabaseClient newLiveClient({bool answer = false, int failJoins = 0}) {
       final live = SupabaseClient(
         'https://project.supabase.co',
         'anon-key',
@@ -722,7 +799,11 @@ void main() {
         realtimeClientOptions: RealtimeClientOptions(
           transport: (url, headers) {
             sockets++;
-            return lastSocket = _FakeSocket(sent, answer: answer);
+            return lastSocket = _FakeSocket(
+              sent,
+              answer: answer,
+              failJoins: failJoins,
+            );
           },
         ),
       );
@@ -737,10 +818,11 @@ void main() {
       Map<String, Object?> next, {
       Duration interval = const Duration(hours: 1),
       bool answer = false,
+      int failJoins = 0,
     }) async {
       respond = () => values(first);
       final config = await init(
-        on: newLiveClient(answer: answer),
+        on: newLiveClient(answer: answer, failJoins: failJoins),
         interval: interval,
       );
       await config.fetchAndActivate();
@@ -843,6 +925,34 @@ void main() {
         sub.cancel();
       });
     });
+
+    test(
+      'a join that follows one that timed out fetches, as any later join',
+      () async {
+        final config = await primed(
+          {'s': 'old'},
+          {'s': 'new'},
+          answer: true,
+          failJoins: 1,
+        );
+        final updates = <Set<String>>[];
+
+        fakeAsync((async) {
+          final sub = config.onConfigUpdated.listen(updates.add);
+          async.elapse(const Duration(seconds: 30));
+          expect(
+            sent.where((m) => m.contains('phx_join')),
+            hasLength(2),
+            reason: 'the first join got no answer, the second one worked',
+          );
+          expect(requests, hasLength(1), reason: 'a signal may have been lost');
+          expect(updates, [
+            {'s'},
+          ]);
+          sub.cancel();
+        });
+      },
+    );
 
     test('signals during the wait share one fetch', () async {
       final config = await primed({'s': 'old'}, {'s': 'new'});
@@ -1132,10 +1242,15 @@ class _FailingStore extends InMemorySharedPreferencesStore {
 /// in [sent]. It receives nothing, or with [answer] an "ok" reply to every
 /// message.
 class _FakeSocket implements WebSocketChannel {
-  _FakeSocket(this.sent, {this.answer = false});
+  _FakeSocket(this.sent, {this.answer = false, this.failJoins = 0});
 
   final List<String> sent;
   final bool answer;
+
+  /// With [answer], how many of the first joins get no reply, so that they
+  /// time out.
+  final int failJoins;
+  var _joins = 0;
   final _incoming = StreamController<Object?>();
 
   List<Object?>? _lastJoin;
@@ -1153,6 +1268,7 @@ class _FakeSocket implements WebSocketChannel {
     final frame = jsonDecode(message) as List;
     final [joinRef, ref, topic, event, _] = frame;
     if (event == 'phx_join') _lastJoin = frame;
+    if (event == 'phx_join' && ++_joins <= failJoins) return;
     _incoming.add(
       jsonEncode([
         joinRef,
