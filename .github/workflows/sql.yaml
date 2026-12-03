@@ -1,0 +1,36 @@
+name: SQL
+
+on:
+  push:
+    branches: [main]
+  # Every PR, to any branch, whatever it touches. `sql` is meant to be a
+  # required check, and a required check behind a branch or path filter never
+  # reports on a PR the filter skips, which blocks that PR forever. Running on
+  # PRs to any branch also checks stacked PRs before they are retargeted.
+  pull_request:
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
+# A new push to a PR makes the run in progress obsolete. Runs on main are never
+# cancelled, so every merge keeps a complete result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sql:
+    name: sql
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Runs supabase/test/remote_config_test.sql, which installs
+      # supabase/remote_config.sql twice, on a throwaway Postgres 17 container.
+      # The runner ships Docker.
+      - name: Run the SQL tests
+        run: tool/test_sql.sh
