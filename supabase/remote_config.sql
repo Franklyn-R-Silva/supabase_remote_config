@@ -21,7 +21,7 @@
 --   values ('welcome_text', 'ios', 'string', '"Hello, iPhone"');
 --
 --   select remote_config_fetch('{"platform": "ios"}');
---   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3, "next_change_at": null, "experiments": []}
+--   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3, "experiments": [], "next_change_at": null}
 --
 -- Value types: 'string', 'number', 'boolean' (the jsonb of that type) and
 -- 'json' (an object or an array).
@@ -57,7 +57,9 @@
 --     on public.<table> for each row execute function public.remote_config_record_history();
 -- A rollback to a version from before a recorded table gained a column leaves
 -- that column out: a row it brings back gets the column's default, and a row
--- it updates in place keeps its value.
+-- it updates in place keeps its value. A generated column is computed again,
+-- and an identity column gets its old value back. Timestamps are recorded in
+-- UTC, whatever the time zone of the session that changed the row.
 --
 -- A rule is a jsonb object with exactly one key:
 --   {"all": [rule, ...]}                   every rule matches (an empty list matches)
@@ -140,11 +142,12 @@
 -- null when there is none). Apps that listen for updates fetch again then.
 -- It says when something changes, never what.
 --
--- Live updates: where the realtime schema exists (Supabase projects have it),
--- every statement that changes one of these tables sends an empty private
--- broadcast, event 'changed' on topic 'remote_config'. Apps that listen fetch
--- again; no config travels over the socket. Clients can receive on that topic
--- and cannot send on it, so no one can fake the signal.
+-- Live updates: where the realtime schema exists with realtime.messages,
+-- realtime.send and realtime.topic (Supabase projects have them), every
+-- statement that changes one of these tables sends an empty private broadcast,
+-- event 'changed' on topic 'remote_config'. Apps that listen fetch again; no
+-- config travels over the socket. Clients can receive on that topic and cannot
+-- send on it, so no one can fake the signal.
 
 begin;
 
@@ -296,6 +299,10 @@ begin
      and (p.default_value = e.value
           or exists (select from public.remote_config_conditional_values v
                       where v.parameter_key = p.key and v.value = e.value))
+     -- Not the rows already logged today: they would use up the limit and insert nothing.
+     and not exists (select from public.remote_config_exposures x
+                      where x.unit = v_unit and x.parameter_key = e.key and x.value = e.value
+                        and x.seen_on = (now() at time zone 'UTC')::date)
    limit greatest(100 - (select count(*) from public.remote_config_exposures x
                           where x.unit = v_unit and x.seen_on = (now() at time zone 'UTC')::date), 0)
   on conflict do nothing;
@@ -688,11 +695,14 @@ $$;
 -- needs access to the history, which makes current_user the owner here: the
 -- caller is the role setting (what PostgREST sets, kept through security
 -- definer calls), else the login role.
+-- UTC: to_jsonb writes a timestamptz in the session's time zone, and rollback
+-- matches the copies by their text, so one instant must always be one text.
 create or replace function public.remote_config_record_history()
 returns trigger
 language plpgsql
 security definer
 set search_path = ''
+set timezone = 'UTC'
 as $$
 declare
   v_version bigint;
@@ -758,6 +768,8 @@ create or replace trigger remote_config_history after insert or update or delete
 -- columns that every copy has: a row that changed before and after the column
 -- came is still one row (its copies match on those columns), and the other
 -- columns take their default on insert and stay as they are on update.
+-- A generated column is left out too (it is computed again), and an identity
+-- "always" column is written on insert only, with its old value.
 -- A row that only changed is updated in place, not deleted and reinserted:
 -- deleting a parent would cascade to children that did not change. The
 -- exception is a table nothing references, where the row is reinserted so
@@ -798,12 +810,13 @@ begin
       from (select distinct table_name from copies) t
      where to_regclass(format('public.%I', t.table_name)) is not null
   ),
-  -- The columns the table has now and every copy has a value for.
+  -- The columns the table has now and every copy has a value for, less the
+  -- generated ones, which are computed again.
   cols as (
     select c.table_name,
            (select array_agg(a.attname::text order by a.attnum)
               from pg_attribute a
-             where a.attrelid = c.rel and a.attnum > 0 and not a.attisdropped
+             where a.attrelid = c.rel and a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
                and not exists (select from copies x
                                 where x.table_name = c.table_name and not x.row_data ? a.attname::text)) as cols
       from changed c
@@ -832,8 +845,11 @@ begin
                     join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any (i.indkey)
                    where i.indrelid = c.rel and i.indisprimary),
            'cols', (select string_agg(quote_ident(k), ', ') from cols l, unnest(l.cols) k where l.table_name = c.table_name),
-           'sets', (select string_agg(format('%1$I = excluded.%1$I', k), ', ')
-                      from cols l, unnest(l.cols) k where l.table_name = c.table_name),
+           -- An identity "always" column takes no value in an update.
+           'sets', (select string_agg(format('%1$I = excluded.%1$I', a.attname), ', ' order by a.attnum)
+                      from cols l, pg_attribute a
+                     where l.table_name = c.table_name and a.attrelid = c.rel
+                       and a.attname::text = any (l.cols) and a.attidentity <> 'a'),
            'leaf', not exists (select from pg_constraint r where r.contype = 'f' and r.confrelid = c.rel),
            'remove', (select coalesce(jsonb_agg(n.row_data), '[]') from net n
                        where n.table_name = c.table_name and n.n < 0),
@@ -859,10 +875,11 @@ begin
   end loop;
 
   for v_t in select e, ord from jsonb_array_elements(v_plan) with ordinality t(e, ord) order by ord loop
+    -- overriding system value: an identity "always" column gets its old value back.
     execute format(
-      'insert into %1$s (%4$s) select %4$s from jsonb_populate_recordset(null::%1$s, $1)
-         on conflict (%2$s) do update set %3$s',
-      v_t.e ->> 'rel', v_t.e ->> 'pk', v_t.e ->> 'sets', v_t.e ->> 'cols')
+      'insert into %1$s (%4$s) overriding system value select %4$s from jsonb_populate_recordset(null::%1$s, $1)
+         on conflict (%2$s) %3$s',
+      v_t.e ->> 'rel', v_t.e ->> 'pk', coalesce('do update set ' || (v_t.e ->> 'sets'), 'do nothing'), v_t.e ->> 'cols')
       using v_t.e -> 'restore';
   end loop;
 
@@ -874,8 +891,10 @@ $$;
 -- Who may call what
 -- =============================================================================
 
--- Supabase grants execute on new functions to anon and authenticated by
--- default, so revoking from public alone is not enough.
+-- Older Supabase projects grant execute on new functions to anon,
+-- authenticated and service_role by default, so revoking from public alone is
+-- not enough. service_role too: the grants below give back what it needs, so
+-- it has the same in a project with default grants and in one without.
 revoke all on function
   public.remote_config_parse_version(text),
   public.remote_config_parse_time(text),
@@ -888,11 +907,12 @@ revoke all on function
   public.remote_config_prune_history(),
   public.remote_config_prune_exposures(),
   public.remote_config_rollback(bigint)
-  from public, anon, authenticated;
+  from public, anon, authenticated, service_role;
 
--- service_role by name too: without default grants, the revoke from public
--- takes away its only one. It also needs the rule check's functions: the
--- check runs with the privileges of whoever writes a condition.
+-- service_role by name: it has none after the revoke. It needs the rule
+-- check's functions: the check runs with the privileges of whoever writes a
+-- condition. It needs no other function that only the database calls (the
+-- rule evaluation, the user id, the trigger function).
 grant execute on function
   public.remote_config_parse_version(text),
   public.remote_config_parse_time(text),
@@ -908,13 +928,17 @@ grant execute on function public.remote_config_prune_history(), public.remote_co
 -- Live updates
 -- =============================================================================
 
--- Only where Supabase Realtime is installed: plain Postgres has no realtime
--- schema. Run this script again after enabling it.
+-- Only where Supabase Realtime is installed, with what this uses: plain
+-- Postgres has no realtime schema, and an older Realtime has the messages
+-- table but not realtime.send, which would make every config write fail. Run
+-- this script again after enabling it.
 do $install$
 declare
   v_table text;
 begin
-  if to_regclass('realtime.messages') is null then
+  if to_regclass('realtime.messages') is null
+     or to_regprocedure('realtime.send(jsonb,text,text,boolean)') is null
+     or to_regprocedure('realtime.topic()') is null then
     return;
   end if;
 
@@ -931,7 +955,7 @@ begin
     return null;
   end;
   $fn$;
-  revoke all on function public.remote_config_notify_changed() from public, anon, authenticated;
+  revoke all on function public.remote_config_notify_changed() from public, anon, authenticated, service_role;
 
   -- Never a table that apps write to, such as assignments or exposures: each
   -- of their rows would make every device fetch again.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1
+
+- `remote_config_rollback` restores a table you recorded yourself that has a `generated always as identity` or a stored generated column: generated columns are computed again, and an identity column gets its old value back, where it used to raise (#67).
+- Live updates are installed only where Realtime has `realtime.send` and `realtime.topic()` as well as `realtime.messages`; with an older Realtime that lacks `send`, every write to a config table used to fail (#68).
+- `remote_config_log_exposures`: a row already logged today no longer uses up the room that is left under the 100 rows a day, so a new row of the same batch is no longer skipped (#69).
+- History is written with the time zone UTC, so `remote_config_rollback` matches the copies of a recorded table with a `timestamptz` column whatever the time zone of the sessions that changed it; it used to restore a wrong row or fail (#70).
+- `service_role` has no EXECUTE on `remote_config_rule_matches`, `remote_config_user_id`, `remote_config_record_history` and `remote_config_notify_changed` in a project with the older default grants either, as in a project without them (#72).
+- The example answer of `remote_config_fetch` in the header of `supabase/remote_config.sql` lists the keys in the order the database prints them (#73).
+
 ## 0.1.0
 
 - `supabase/remote_config.sql`: tables for parameters, conditions and conditional values, and `remote_config_fetch(context)`, which resolves every parameter on the server and returns only the values, as `{"values": {key: value}}` (#2).

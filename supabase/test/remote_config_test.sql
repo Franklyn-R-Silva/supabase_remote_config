@@ -113,6 +113,16 @@ begin
 end
 $$;
 
+-- Records a table of one's own the way the header says: both triggers.
+create procedure test.record(p_table text) language plpgsql as $$
+begin
+  execute format('create trigger remote_config_lock before insert or update or delete on public.%I
+                    for each statement execute function public.remote_config_record_history()', p_table);
+  execute format('create trigger remote_config_history after insert or update or delete on public.%I
+                    for each row execute function public.remote_config_record_history()', p_table);
+end
+$$;
+
 -- =============================================================================
 -- The script, twice
 -- =============================================================================
@@ -129,6 +139,46 @@ begin
   assert not exists (select from pg_trigger where tgname = 'remote_config_changed'), 'no triggers without realtime';
 end
 $$;
+
+\echo '== the header shows the answer of fetch the way jsonb prints it'
+-- Read from the copy tool/test_sql.sh puts in the container.
+do $$
+declare
+  v_example text := substring(pg_read_file('/work/remote_config.sql') from '-- (\{"values": [^\n]*\})\n');
+begin
+  assert v_example is not null, 'the header has an example of the answer';
+  assert v_example = v_example::jsonb::text, format('jsonb prints it as %s', v_example::jsonb::text);
+end
+$$;
+
+\echo '== an older Realtime has messages and topic() but not send: live updates stay off, and the config can be written'
+create schema realtime;
+create table realtime.messages (
+  id        bigint generated always as identity primary key,
+  topic     text not null,
+  extension text not null,
+  payload   jsonb,
+  event     text,
+  private   boolean not null default false
+);
+create function realtime.topic() returns text language sql stable as $$
+  select nullif(current_setting('realtime.topic', true), '')
+$$;
+\ir ../remote_config.sql
+-- Rolled back, so that the versions below stay what they are.
+begin;
+insert into public.remote_config_parameters (key, value_type, default_value) values ('no_send', 'string', '"a"');
+update public.remote_config_parameters set description = 'd' where key = 'no_send';
+delete from public.remote_config_parameters where key = 'no_send';
+rollback;
+do $$
+begin
+  assert to_regprocedure('public.remote_config_notify_changed()') is null, 'no trigger function without realtime.send';
+  assert not exists (select from pg_trigger where tgname = 'remote_config_changed'), 'no triggers without realtime.send';
+  assert not exists (select from pg_policies where schemaname = 'realtime'), 'no policy without realtime.send';
+end
+$$;
+drop schema realtime cascade;
 
 -- Supabase's realtime schema, cut down to what the script touches. Like
 -- there, anon and authenticated hold every privilege on messages and RLS is
@@ -1241,6 +1291,29 @@ begin
 end
 $$;
 
+\echo '== a row logged already does not use up the room that is left under the cap'
+do $$
+begin
+  -- Each unit has 99 rows today, one of them the exposure a batch repeats, and
+  -- room for exactly one more: the new row of the batch, whichever key sorts first.
+  insert into public.remote_config_exposures (parameter_key, value, unit)
+  select 'filler', to_jsonb(i), u from generate_series(1, 98) i, unnest(array['dup-a', 'dup-b']) u;
+  insert into public.remote_config_exposures (parameter_key, value, unit) values
+    ('exp_a', 'false', 'dup-a'), ('exp_b', '"control"', 'dup-b');
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_a": false, "exp_b": "control"}', 'dup-a');
+  perform public.remote_config_log_exposures('{"exp_a": false, "exp_b": "control"}', 'dup-b');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures where unit = 'dup-a') = 100
+     and exists (select from public.remote_config_exposures where unit = 'dup-a' and parameter_key = 'exp_b'),
+         'the new exp_b is logged, the repeated exp_a is not';
+  assert (select count(*) from public.remote_config_exposures where unit = 'dup-b') = 100
+     and exists (select from public.remote_config_exposures where unit = 'dup-b' and parameter_key = 'exp_a'),
+         'the new exp_a is logged, the repeated exp_b is not';
+  delete from public.remote_config_exposures where unit in ('dup-a', 'dup-b');
+end
+$$;
+
 \echo '== prune_exposures deletes the exposures older than exposures_keep_days, for service_role'
 do $$
 declare
@@ -1594,6 +1667,76 @@ begin
 end
 $$;
 
+\echo '== identity and generated columns of a recorded table: rollback computes or restores them, and does not write them'
+-- ident: an identity "always" key and a stored generated column, referenced by
+-- ident_kid, so its rows are updated in place. ident_leaf: nothing references
+-- it, so its rows are inserted again, with a second identity column that is
+-- not the key.
+create table public.remote_config_ident (
+  id   bigint generated always as identity primary key,
+  name text not null,
+  size int generated always as (length(name)) stored
+);
+create table public.remote_config_ident_kid (
+  id     int primary key,
+  parent bigint not null references public.remote_config_ident (id)
+);
+create table public.remote_config_ident_leaf (
+  name text primary key,
+  seq  bigint generated always as identity
+);
+call test.record('remote_config_ident');
+call test.record('remote_config_ident_leaf');
+insert into public.remote_config_ident (name) values ('a'), ('bbb'), ('cc');
+insert into public.remote_config_ident_leaf (name) values ('x'), ('y');
+select test.mark('i0'),
+       set_config('test.snapi', (select jsonb_agg(to_jsonb(t) order by id) from public.remote_config_ident t)::text, false) as snapi,
+       set_config('test.snapl', (select jsonb_agg(to_jsonb(t) order by name) from public.remote_config_ident_leaf t)::text, false) as snapl \gset
+delete from public.remote_config_ident where name = 'a';
+update public.remote_config_ident set name = 'bbbb' where name = 'bbb';
+insert into public.remote_config_ident (name) values ('new');
+update public.remote_config_ident_leaf set name = 'z' where name = 'y';
+delete from public.remote_config_ident_leaf where name = 'x';
+do $$
+begin
+  perform test.act_as('service_role');
+  perform public.remote_config_rollback(test.marked('i0'));
+  perform test.act_as('postgres');
+  assert (select jsonb_agg(to_jsonb(t) order by id) from public.remote_config_ident t) = current_setting('test.snapi')::jsonb,
+         'the rows are back with their ids, and the generated size is computed again';
+  assert (select jsonb_agg(to_jsonb(t) order by name) from public.remote_config_ident_leaf t) = current_setting('test.snapl')::jsonb,
+         'the identity column that is not the key has its old values';
+end
+$$;
+drop table public.remote_config_ident_kid;
+drop table public.remote_config_ident;
+drop table public.remote_config_ident_leaf;
+
+\echo '== a recorded table with a timestamptz column: the sessions'' time zones do not matter to rollback'
+create table public.remote_config_tz (
+  id int primary key,
+  at timestamptz not null,
+  n  int not null
+);
+call test.record('remote_config_tz');
+select test.mark('z0') \gset
+set timezone = 'UTC';
+insert into public.remote_config_tz values (1, '2026-01-01 10:00:00+00', 0);
+select test.mark('z1') \gset
+update public.remote_config_tz set n = 1;
+set timezone = 'America/Sao_Paulo';
+update public.remote_config_tz set n = 2;
+reset timezone;
+do $$
+begin
+  perform public.remote_config_rollback(test.marked('z1'));
+  assert (select n from public.remote_config_tz) = 0, 'back to the row as the first session wrote it';
+  perform public.remote_config_rollback(test.marked('z0'));
+  assert not exists (select from public.remote_config_tz), 'and back to before it existed';
+end
+$$;
+drop table public.remote_config_tz;
+
 -- =============================================================================
 -- Retention
 -- =============================================================================
@@ -1931,7 +2074,45 @@ begin
   perform test.expect_error($q$delete from public.remote_config_history$q$, '42501');
   perform test.expect_error($q$update public.remote_config_settings set version = 0$q$, '42501');
   perform test.expect_error($q$insert into public.remote_config_settings (singleton) values (false)$q$, '42501');
+
+  -- Only the database calls these (fetch, the triggers), with the default
+  -- grants of an older project or without.
+  perform test.expect_error($q$select public.remote_config_rule_matches('{}', '{}')$q$, '42501');
+  perform test.expect_error($q$select public.remote_config_user_id()$q$, '42501');
+  perform test.expect_error($q$select public.remote_config_record_history()$q$, '42501');
+  perform test.expect_error($q$select public.remote_config_notify_changed()$q$, '42501');
   perform test.act_as('postgres');
+  assert (select array_agg(proname::text order by proname) from pg_proc
+           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%'
+             and has_function_privilege('service_role', oid, 'execute'))
+       = array['remote_config_fetch', 'remote_config_log_exposures', 'remote_config_parse_time',
+               'remote_config_parse_version', 'remote_config_prune_exposures', 'remote_config_prune_history',
+               'remote_config_rollback', 'remote_config_rule_valid'],
+         'service_role executes what it needs, and nothing that only the database calls';
+end
+$$;
+
+\echo '== running the script again over a populated install changes nothing'
+create function test.footprint() returns jsonb language sql as $$
+  select jsonb_build_object(
+    'rows', test.snapshot() || jsonb_build_object(
+      'settings', (select to_jsonb(s) from public.remote_config_settings s),
+      'history', (select jsonb_agg(to_jsonb(h) order by id) from public.remote_config_history h),
+      'exposures', (select jsonb_agg(to_jsonb(e) order by id) from public.remote_config_exposures e)),
+    'functions', (select jsonb_object_agg(p.oid::regprocedure::text, p.proacl::text) from pg_proc p
+                   where p.pronamespace = 'public'::regnamespace and p.proname like 'remote\_config\_%'),
+    'relations', (select jsonb_object_agg(c.relname, c.relacl::text) from pg_class c
+                   where c.relnamespace = 'public'::regnamespace and c.relname like 'remote\_config\_%'),
+    'triggers', (select jsonb_agg(t.tgrelid::regclass::text || '.' || t.tgname order by t.tgrelid::regclass::text, t.tgname)
+                   from pg_trigger t where not t.tgisinternal and t.tgrelid::regclass::text like 'remote\_config\_%'),
+    'fetch', public.remote_config_fetch('{"platform": "android", "install_id": "i1"}'))
+$$;
+select set_config('test.footprint', test.footprint()::text, false) as footprint \gset
+\ir ../remote_config.sql
+do $$
+begin
+  assert test.footprint() = current_setting('test.footprint')::jsonb,
+         'the rows, history, privileges, triggers and the answer of fetch are as they were';
 end
 $$;
 
