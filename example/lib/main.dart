@@ -1,4 +1,6 @@
-import 'package:flutter/material.dart';
+// Widgets only: Flutter 3.50 deprecates package:flutter/material.dart for
+// package:material_ui, and the example must build from Flutter 3.35 on.
+import 'package:flutter/widgets.dart';
 import 'package:supabase/supabase.dart';
 import 'package:supabase_remote_config/supabase_remote_config.dart';
 
@@ -34,16 +36,13 @@ class ExampleApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'supabase_remote_config example',
-      home: Scaffold(
-        appBar: AppBar(title: const Text('supabase_remote_config')),
-        body: Center(
-          child: Text(
-            '${config.getString('welcome_text')}\n'
-            '(source: ${config.getSource('welcome_text').name})',
-            textAlign: TextAlign.center,
-          ),
+    return Directionality(
+      textDirection: TextDirection.ltr,
+      child: Center(
+        child: Text(
+          '${config.getString('welcome_text')}\n'
+          '(source: ${config.getSource('welcome_text').name})',
+          textAlign: TextAlign.center,
         ),
       ),
     );
