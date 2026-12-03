@@ -45,12 +45,20 @@ begin
 end
 $$;
 
+-- {"platform": {"in": ["android"]}} inside p_levels nested all.
+create function test.nested_rule(p_levels integer) returns jsonb language sql as $$
+  select (repeat('{"all": [', p_levels) || '{"platform": {"in": ["android"]}}' || repeat(']}', p_levels))::jsonb
+$$;
+
 -- =============================================================================
 -- The script, twice
 -- =============================================================================
 
-\echo '== install the script, then install it again'
+\echo '== install the script, then again over what an older install left'
 \ir ../remote_config.sql
+-- The rule function before p_depth.
+create function public.remote_config_rule_matches(p_rule jsonb, p_context jsonb) returns boolean
+  language sql as 'select false';
 \ir ../remote_config.sql
 
 do $$
@@ -184,6 +192,24 @@ begin
   assert not public.remote_config_rule_matches(null, v_ctx), 'sql null';
   assert not public.remote_config_rule_matches(v_android, '{}'), 'no platform in the context';
   assert not public.remote_config_rule_matches(v_android, null), 'no context';
+end
+$$;
+
+\echo '== a rule nested too deep is false, and fails only its own condition'
+do $$
+declare
+  v_ctx jsonb := '{"platform": "android"}';
+begin
+  assert public.remote_config_rule_matches(test.nested_rule(32), v_ctx), '32 levels';
+  assert not public.remote_config_rule_matches(test.nested_rule(33), v_ctx), '33 levels';
+  assert not public.remote_config_rule_matches(test.nested_rule(1000), v_ctx), '1000 levels, no stack overflow';
+
+  insert into public.remote_config_conditions (name, priority, rule) values ('deep', 30, test.nested_rule(1000));
+  insert into public.remote_config_conditional_values (parameter_key, condition_name, value_type, value)
+    values ('welcome_text', 'deep', 'string', '"Hello, deep"');
+  assert public.remote_config_fetch(v_ctx) -> 'values' ->> 'welcome_text' = 'Hello, Android',
+         'the deep condition is false, the others still match';
+  delete from public.remote_config_conditions where name = 'deep';
 end
 $$;
 

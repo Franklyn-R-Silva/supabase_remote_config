@@ -28,6 +28,8 @@
 --   {"any": [rule, ...]}           at least one rule matches
 --   {"platform": {"in": [...]}}    the context's "platform" is one of the strings
 -- Anything else is false: a rule this version does not know never matches.
+-- So is a rule inside more than 32 nested all/any: an over-deep rule makes
+-- only its own condition false, instead of failing the whole fetch.
 
 -- =============================================================================
 -- Tables
@@ -80,9 +82,14 @@ revoke all on table public.remote_config_conditional_values from public, anon, a
 -- Rules
 -- =============================================================================
 
--- Fails closed: a malformed rule, or one with an operator not listed in the
--- header, is false.
-create or replace function public.remote_config_rule_matches(p_rule jsonb, p_context jsonb)
+-- Fails closed: a malformed rule, one with an operator not listed in the
+-- header, or one nested too deep, is false. p_depth counts the all/any around
+-- p_rule; callers leave it out.
+--
+-- Installs from before p_depth have a (jsonb, jsonb) version, which would
+-- make every two-argument call ambiguous.
+drop function if exists public.remote_config_rule_matches(jsonb, jsonb);
+create or replace function public.remote_config_rule_matches(p_rule jsonb, p_context jsonb, p_depth integer default 0)
 returns boolean
 language plpgsql
 immutable
@@ -92,7 +99,9 @@ declare
   v_op  text;
   v_arg jsonb;
 begin
-  if jsonb_typeof(p_rule) is distinct from 'object'
+  -- Before any recursion: a deep enough rule would exceed the stack depth.
+  if p_depth > 32
+     or jsonb_typeof(p_rule) is distinct from 'object'
      or (select count(*) from jsonb_object_keys(p_rule)) <> 1 then
     return false;
   end if;
@@ -103,7 +112,7 @@ begin
       return false;
     end if;
     return (select case v_op when 'all' then coalesce(bool_and(m), true) else coalesce(bool_or(m), false) end
-              from (select public.remote_config_rule_matches(r, p_context) as m
+              from (select public.remote_config_rule_matches(r, p_context, p_depth + 1) as m
                       from jsonb_array_elements(v_arg) r) s);
   end if;
 
@@ -155,7 +164,7 @@ $$;
 
 -- Supabase grants execute on new functions to anon and authenticated by
 -- default, so revoking from public alone is not enough.
-revoke all on function public.remote_config_rule_matches(jsonb, jsonb) from public, anon, authenticated;
+revoke all on function public.remote_config_rule_matches(jsonb, jsonb, integer) from public, anon, authenticated;
 revoke all on function public.remote_config_fetch(jsonb) from public, anon, authenticated;
 
 grant execute on function public.remote_config_fetch(jsonb) to anon, authenticated;
