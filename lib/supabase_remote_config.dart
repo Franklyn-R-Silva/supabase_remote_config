@@ -3,6 +3,7 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -35,6 +36,9 @@ enum RemoteConfigSource {
 /// await config.fetchAndActivate();
 /// config.getString('welcome_text');
 /// ```
+///
+/// To pick up changes while the app runs, listen to [onConfigUpdated] and
+/// activate when it suits the app.
 class RemoteConfig {
   RemoteConfig._(
     this._client,
@@ -62,6 +66,15 @@ class RemoteConfig {
   // Whose values the last successful fetch returned.
   String? _lastUser;
   Future<void>? _inFlight;
+  // Created with the first listener: apps that never listen open no socket.
+  late final _updates = StreamController<Set<String>>.broadcast(
+    onListen: _subscribe,
+    onCancel: _unsubscribe,
+  );
+  final _random = Random();
+  RealtimeChannel? _channel;
+  AppLifecycleListener? _lifecycle;
+  Timer? _debounce;
 
   /// Loads the values activated last time from disk, so the app starts
   /// offline with them, and returns without touching the network. It never
@@ -158,13 +171,17 @@ class RemoteConfig {
   ///
   /// The active values never change here, and a failed fetch keeps nothing,
   /// so catching the error is enough.
-  Future<void> fetch() =>
-      _inFlight ??= _fetch().whenComplete(() => _inFlight = null);
+  Future<void> fetch() => _fetchShared();
 
-  Future<void> _fetch() async {
+  // [force] skips the minimum fetch interval, not the other rules.
+  Future<void> _fetchShared({bool force = false}) =>
+      _inFlight ??= _fetch(force: force).whenComplete(() => _inFlight = null);
+
+  Future<void> _fetch({required bool force}) async {
     final user = _userOf(_client);
     final since = _sinceFetch;
-    if (since != null &&
+    if (!force &&
+        since != null &&
         user == _lastUser &&
         since.elapsed < _minimumFetchInterval) {
       return;
@@ -185,7 +202,7 @@ class RemoteConfig {
         )
         .timeout(_fetchTimeout);
     // Signed in or out during the call: these values are someone else's.
-    if (_userOf(_client) != user) return _fetch();
+    if (_userOf(_client) != user) return _fetch(force: force);
     // Keys beside `values` are metadata, never parameters.
     _fetched = switch (response) {
       {'values': final Map<String, Object?> values} => _frozen(values),
@@ -231,6 +248,89 @@ class RemoteConfig {
   Future<bool> fetchAndActivate() async {
     await fetch();
     return activate();
+  }
+
+  /// Emits the keys whose values changed on the server: added, removed or
+  /// changed since the active values. Nothing is emitted when the fetched
+  /// values equal the active ones.
+  ///
+  /// The new values are fetched, not activated: call [activate] when the app
+  /// is ready for them. Until then, later changes report these keys again.
+  ///
+  /// Opt-in, like `firebase_remote_config`'s `onConfigUpdated`. The first
+  /// listener subscribes to a private Realtime channel and the last one to
+  /// cancel leaves it, so an app that never listens opens no socket. There
+  /// is nothing else to dispose: cancel the subscription. Use one
+  /// [RemoteConfig] per client, because the channel has a fixed name.
+  ///
+  /// Realtime carries only an empty "changed" signal, and no config goes over
+  /// the socket. After a signal the client waits a random 1 to 5 seconds, so
+  /// that the devices do not all fetch at the same moment, then fetches
+  /// regardless of `minimumFetchInterval`. Signals that arrive during the
+  /// wait share that one fetch. The same refetch runs when the app is shown
+  /// again after being hidden, since a signal may have been missed then.
+  ///
+  /// A refetch that fails is dropped without an error: the next signal or
+  /// resume tries again, and [fetch] reports errors.
+  ///
+  /// The database side is the live updates section of
+  /// `supabase/remote_config.sql`: run the script again to add it to an
+  /// existing project.
+  Stream<Set<String>> get onConfigUpdated => _updates.stream;
+
+  void _subscribe() {
+    _channel = _client
+        .channel(
+          'remote_config',
+          opts: const RealtimeChannelConfig(private: true),
+        )
+        .onBroadcast(event: 'changed', callback: (_) => handleChangeSignal())
+        .subscribe();
+    // A signal sent while the app was hidden may never have arrived.
+    _lifecycle = AppLifecycleListener(onShow: handleChangeSignal);
+  }
+
+  void _unsubscribe() {
+    _debounce?.cancel();
+    _debounce = null;
+    _lifecycle?.dispose();
+    _lifecycle = null;
+    final channel = _channel;
+    _channel = null;
+    if (channel != null) unawaited(_client.removeChannel(channel));
+  }
+
+  /// What the Realtime channel does on a "changed" signal, and the app on
+  /// being shown again: starts the wait before [onConfigUpdated] refetches.
+  @visibleForTesting
+  void handleChangeSignal() {
+    // A signal can still arrive while the channel is leaving.
+    if (!_updates.hasListener) return;
+    _debounce ??= Timer(
+      Duration(milliseconds: 1000 + _random.nextInt(4000)),
+      () {
+        _debounce = null;
+        unawaited(_refetch());
+      },
+    );
+  }
+
+  Future<void> _refetch() async {
+    try {
+      await _fetchShared(force: true);
+    } catch (_) {
+      // Dropped: see onConfigUpdated.
+      return;
+    }
+    final fetched = _fetched;
+    if (fetched == null) return; // Activated by the app meanwhile.
+    final changed = {
+      for (final key in {..._active.keys, ...fetched.keys})
+        if (_active.containsKey(key) != fetched.containsKey(key) ||
+            jsonEncode(_active[key]) != jsonEncode(fetched[key]))
+          key,
+    };
+    if (changed.isNotEmpty) _updates.add(Set.unmodifiable(changed));
   }
 
   /// Where [key]'s value comes from. A value of the wrong type still reports
