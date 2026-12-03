@@ -130,3 +130,27 @@ request per `minimumFetchInterval`.
   interval.
 - Calls that overlap share one request, so a fetch at startup and one on
   resume do not both go out.
+
+## Testing
+
+`package:supabase_remote_config/testing.dart` has `FakeRemoteConfig`, a
+`RemoteConfig` that keeps its values in memory and never touches the network
+or the disk. Pass it where your code takes a `RemoteConfig`; the getters,
+`getSource`, `fetch`, `activate` and `onConfigUpdated` behave as the real
+ones do.
+
+```dart
+final config = FakeRemoteConfig(
+  values: {'new_checkout': false},
+  defaults: {'max_items': 20},
+);
+expect(config.getBool('new_checkout'), isFalse);
+
+// The server changed: emits {'new_checkout'} on onConfigUpdated.
+config.setValues({'new_checkout': true});
+await config.activate();
+expect(config.getBool('new_checkout'), isTrue);
+```
+
+`setValues` takes all the values the server would return, so a key left out
+counts as removed. As with a live update, they wait for `activate()`.
