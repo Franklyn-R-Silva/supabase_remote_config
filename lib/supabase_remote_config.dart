@@ -366,13 +366,20 @@ class RemoteConfig {
   Stream<Set<String>> get onConfigUpdated => _updates.stream;
 
   void _subscribe() {
+    var joined = false;
     _channel = _client
         .channel(
           'remote_config',
           opts: const RealtimeChannelConfig(private: true),
         )
         .onBroadcast(event: 'changed', callback: (_) => handleChangeSignal())
-        .subscribe();
+        .subscribe((status, _) {
+          if (status != RealtimeSubscribeStatus.subscribed) return;
+          // Joining again means the socket dropped, and a signal sent
+          // meanwhile never arrived.
+          if (joined) handleChangeSignal();
+          joined = true;
+        });
     // A signal sent while the app was hidden may never have arrived.
     _lifecycle = AppLifecycleListener(onShow: handleChangeSignal);
     // A fetch before the first listener may have found a change to come.
@@ -391,8 +398,9 @@ class RemoteConfig {
     if (channel != null) unawaited(_client.removeChannel(channel));
   }
 
-  /// What the Realtime channel does on a "changed" signal, and the app on
-  /// being shown again: starts the wait before [onConfigUpdated] refetches.
+  /// What the Realtime channel does on a "changed" signal or on joining
+  /// again, and the app on being shown again: starts the wait before
+  /// [onConfigUpdated] refetches.
   @visibleForTesting
   void handleChangeSignal() {
     // A signal can still arrive while the channel is leaving.
