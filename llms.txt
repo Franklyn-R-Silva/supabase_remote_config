@@ -1,0 +1,25 @@
+# supabase_remote_config
+
+> Remote Config and feature flags for Flutter on Supabase. One class, `RemoteConfig`: in-code defaults, typed getters that never throw, and the last activated values cached on disk so the app starts offline. Values come from the `remote_config_fetch` Postgres function on your Supabase project, called through the `SupabaseClient` you pass in. Depends on `supabase` (the pure Dart client) and `shared_preferences`. Flutter 3.35 or later.
+
+Install with `flutter pub add supabase_remote_config` and import `package:supabase_remote_config/supabase_remote_config.dart`. Key facts:
+
+- `await RemoteConfig.initialize(client, appVersion: '1.4.0', defaults: {...}, minimumFetchInterval: ...)` loads the cached values and never touches the network. In a `supabase_flutter` app, pass `Supabase.instance.client`.
+- `fetch()` calls `remote_config_fetch` with `{"platform", "app_version", "locale"}` and keeps the result aside; `activate()` makes it active and caches it. `activate()` and `fetchAndActivate()` return whether the active values changed.
+- A failed fetch throws (a `PostgrestException`, a network error, or a `FormatException` for a response that is not an object) and leaves the active values as they were, so wrap it in try/catch.
+- `fetch()` does nothing while the last successful fetch is younger than `minimumFetchInterval` (default 1 hour). The interval is kept in memory, so the first fetch after launch always goes out.
+- `getBool`, `getInt`, `getDouble`, `getString` and `getJson` return the remote value if it has the right type, else the default, else `false` / `0` / `0.0` / `''` / `null`. `getSource(key)` returns `ValueSource.remote` or `ValueSource.defaults`.
+
+## Docs
+
+- [README](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/README.md): Install, the Flutter client, how fetch, activate, the interval and the getters behave
+- [Example](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/example/lib/main.dart): A one-screen app that initializes, fetches and activates, and shows a value
+
+## Package
+
+- [pub.dev](https://pub.dev/packages/supabase_remote_config): Versions, install instructions, score
+- [API reference](https://pub.dev/documentation/supabase_remote_config/latest/): Generated dartdoc for every public class and method
+
+## Optional
+
+- [Changelog](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_remote_config/main/CHANGELOG.md): Every release
