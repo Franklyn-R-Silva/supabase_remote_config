@@ -1,0 +1,19 @@
+# Only the Dart source is kept: `flutter create .` generates the platform
+# runners (see README.md), and they would only go stale here.
+.metadata
+/android/
+/ios/
+/linux/
+/macos/
+/windows/
+/web/
+
+# Build output and tooling
+.dart_tool/
+.flutter-plugins-dependencies
+/build/
+pubspec.lock
+
+# IDE
+*.iml
+.idea/
