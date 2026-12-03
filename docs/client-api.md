@@ -37,6 +37,7 @@ returns and pass it where you need it.
 | `getString(key)` | `String` | |
 | `getJson(key)` | `Object?` | |
 | `getSource(key)` | `RemoteConfigSource` | Where `key`'s value comes from. |
+| `onConfigUpdated` | `Stream<Set<String>>` | The keys whose fetched values differ from the active ones. See [Live updates](#live-updates). |
 
 ## Getters
 
@@ -154,6 +155,11 @@ whatever `minimumFetchInterval` says, when:
 
 A refetch that fails is dropped without an error: the next signal or resume
 tries again.
+
+The database side is part of `supabase/remote_config.sql` and needs
+Supabase Realtime, which Supabase projects have. A trigger sends the signal
+on every change to a config table, and clients can receive it but not send
+it. On a project set up before live updates, run the file again.
 
 ## Testing
 
