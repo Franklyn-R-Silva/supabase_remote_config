@@ -37,8 +37,8 @@ typedef _Cached = ({Map<String, Object?> values, Set<String> experiments});
 /// activate when it suits the app.
 ///
 /// Reading a key that the server marks as an experiment with a getter also
-/// tells the server which value this user saw, once per value, without ever
-/// failing the read.
+/// tells the server which value this user saw, once per value and user,
+/// without ever failing the read.
 class RemoteConfig {
   RemoteConfig._(
     this._client,
@@ -50,7 +50,7 @@ class RemoteConfig {
     this._installId,
     this._active,
     this._experiments,
-  );
+  ) : _activeUser = _userOf(_client);
 
   static const _cacheKey = 'supabase_remote_config.active';
   static const _installIdKey = 'supabase_remote_config.install_id';
@@ -69,8 +69,11 @@ class RemoteConfig {
   // Which keys of the active and of the fetched values are experiments.
   Set<String> _experiments;
   Set<String>? _fetchedExperiments;
+  // Whose values are active: the signed-in user's at launch (the cache is
+  // only read for them), then the one the last activated fetch was for.
+  String? _activeUser;
   // The value of each experiment the app has read, as JSON, so that it is
-  // logged once; and the reads waiting to be sent.
+  // logged once per user; and the reads waiting to be sent.
   final _exposed = <String, String>{};
   final _pending = <String, Object?>{};
   // Monotonic, so a device clock set back cannot stop fetches.
@@ -134,26 +137,35 @@ class RemoteConfig {
     );
   }
 
+  // The id of this run when there is no store to keep it in, so that a second
+  // initialize of the run has the same one.
+  static String? _unsavedInstallId;
+
   /// The id made on first launch and kept in [prefs]: 128 random bits as hex.
   /// A store that cannot be read or written leaves an id for this run only.
   static Future<String> _loadInstallId(SharedPreferences? prefs) async {
+    if (prefs == null) return _unsavedInstallId ??= _newInstallId();
     try {
-      final saved = prefs?.getString(_installIdKey);
+      final saved = prefs.getString(_installIdKey);
       if (saved != null && saved.isNotEmpty) return saved;
     } catch (_) {
       // Made again below.
     }
-    final random = Random.secure();
-    final id = [
-      for (var i = 0; i < 16; i++)
-        random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-    ].join();
+    final id = _newInstallId();
     try {
-      await prefs?.setString(_installIdKey, id);
+      await prefs.setString(_installIdKey, id);
     } catch (_) {
       // Best effort: it is the same id until the app closes.
     }
     return id;
+  }
+
+  static String _newInstallId() {
+    final random = Random.secure();
+    return [
+      for (var i = 0; i < 16; i++)
+        random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ].join();
   }
 
   /// The cached values, if they were saved for this project and user.
@@ -306,6 +318,10 @@ class RemoteConfig {
     final changed = jsonEncode(fetched) != jsonEncode(_active);
     _active = fetched;
     _experiments = experiments;
+    // The server counts a user's exposures, so a user who has not seen a
+    // value yet has not been logged for it, even when someone else has.
+    if (_activeUser != _lastUser) _exposed.clear();
+    _activeUser = _lastUser;
     // Saved even when unchanged: the same values may now belong to a
     // signed-in user, and the next launch only reads that user's cache.
     try {
@@ -348,7 +364,9 @@ class RemoteConfig {
   /// that the devices do not all fetch at the same moment, then fetches
   /// regardless of `minimumFetchInterval`. Signals that arrive during the
   /// wait share that one fetch. The same refetch runs when the app is shown
-  /// again after being hidden, since a signal may have been missed then.
+  /// again after being hidden, since a signal may have been missed then, and
+  /// when the channel joins after a join that failed or after a dropped
+  /// connection.
   ///
   /// A time condition changes the values at a set moment with no table
   /// change, so no signal. `remote_config_fetch` also returns the next such
@@ -366,7 +384,7 @@ class RemoteConfig {
   Stream<Set<String>> get onConfigUpdated => _updates.stream;
 
   void _subscribe() {
-    var joined = false;
+    var reported = false;
     _channel = _client
         .channel(
           'remote_config',
@@ -374,11 +392,14 @@ class RemoteConfig {
         )
         .onBroadcast(event: 'changed', callback: (_) => handleChangeSignal())
         .subscribe((status, _) {
-          if (status != RealtimeSubscribeStatus.subscribed) return;
-          // Joining again means the socket dropped, and a signal sent
-          // meanwhile never arrived.
-          if (joined) handleChangeSignal();
-          joined = true;
+          final before = reported;
+          reported = true;
+          // A join after any other status (a join that failed, or a
+          // connection that dropped) means the channel was down, and a signal
+          // sent meanwhile never arrived. The first join that works is not.
+          if (before && status == RealtimeSubscribeStatus.subscribed) {
+            handleChangeSignal();
+          }
         });
     // A signal sent while the app was hidden may never have arrived.
     _lifecycle = AppLifecycleListener(onShow: handleChangeSignal);
@@ -440,12 +461,18 @@ class RemoteConfig {
     return _values;
   }
 
-  // Queues the value the app is about to use, once per value, and sends what
-  // is queued in one call after the current event. Only a remote value counts:
-  // an app that never got one is not in the experiment.
+  // Queues the value the app is about to use, once per value and user, and
+  // sends what is queued in calls of at most 50 after the current event. Only
+  // a remote value counts: an app that never got one is not in the experiment.
+  // Nor does a value fetched for another user: the server takes the user from
+  // the request, and would count it for whoever is signed in now.
   // shortcut: a lost call is not retried, the next new value or launch logs.
   void _expose(String key) {
-    if (!_experiments.contains(key) || !_active.containsKey(key)) return;
+    if (!_experiments.contains(key) ||
+        !_active.containsKey(key) ||
+        _activeUser != _userOf(_client)) {
+      return;
+    }
     final value = _active[key];
     final seen = jsonEncode(value);
     if (_exposed[key] == seen) return;
@@ -454,16 +481,26 @@ class RemoteConfig {
     _pending[key] = value;
   }
 
+  // The most keys remote_config_log_exposures takes in one call.
+  static const _maxExposures = 50;
+
   Future<void> _logExposures() async {
-    final exposures = Map.of(_pending);
+    final exposures = _pending.entries.toList();
     _pending.clear();
-    try {
-      await _client.rpc(
-        'remote_config_log_exposures',
-        params: {'p_exposures': exposures, 'p_install_id': _installId},
-      );
-    } catch (_) {
-      // The app never sees it: a read must not fail for want of a log.
+    for (var i = 0; i < exposures.length; i += _maxExposures) {
+      try {
+        await _client.rpc(
+          'remote_config_log_exposures',
+          params: {
+            'p_exposures': Map.fromEntries(
+              exposures.skip(i).take(_maxExposures),
+            ),
+            'p_install_id': _installId,
+          },
+        );
+      } catch (_) {
+        // The app never sees it: a read must not fail for want of a log.
+      }
     }
   }
 

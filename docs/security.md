@@ -31,8 +31,8 @@ Nothing else is open to them.
 `remote_config_fetch` is a `security definer` function: it runs as its owner
 so it can read the tables the caller cannot. Supabase's Security Advisor
 flags it as a security definer function that `anon` can execute. That is
-expected: it is the only way in, its only input is the context, and it
-returns only values. It runs with an empty `search_path`, so objects a
+expected: it is the only way to read the config, its only input is the
+context, and it returns only values. It runs with an empty `search_path`, so objects a
 caller creates cannot stand in for the ones it reads.
 
 **The context is claimed by the client.** Platform, app version, locale and

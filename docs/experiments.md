@@ -41,14 +41,19 @@ final label = config.getString('checkout_button');
 ## What the client logs
 
 The first time the app reads an experiment's key, with any getter, the client
-queues the value it returned. A moment later it sends what is queued in one
-call to `remote_config_log_exposures`, with the install id. So:
+queues the value it returned. A moment later it sends what is queued to
+`remote_config_log_exposures`, with the install id, in calls of at most 50
+experiments, the most the server takes. So:
 
 - Only values from the server count. A key that is still on its in-code
   default (the server has not been fetched yet, or sent no value) is not
   logged.
-- A value is logged once per run of the app. After an `activate()` brings a
-  new value, the next read logs that one.
+- A value is logged once per user in a run of the app. After an `activate()`
+  brings a new value, the next read logs that one. So does the first read
+  after someone signs in, out, or as another user and their values are active,
+  also when the value is the same: the server counts users, not values. Until
+  then, the active values belong to the previous user, and reading them logs
+  nothing.
 - Reading is what counts, not fetching: a user who never gets to the screen is
   not an exposure.
 - The call never fails a read, and a failed call is not retried: the next new

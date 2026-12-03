@@ -73,8 +73,9 @@ select remote_config_rule_matches('{"platform": {"in": ["ios"]}}', '{"platform":
 
 The details:
 
-- **Platform.** The client sends `android`, `ios`, `macos`, `windows`, `linux`
-  or `web`. On the web it is always `web`, whatever the operating system.
+- **Platform.** The client sends `android`, `ios`, `macos`, `windows`, `linux`,
+  `fuchsia` or `web`. On the web it is always `web`, whatever the operating
+  system.
 - **App version.** It is the `appVersion` you pass to `initialize`. A version
   has one to four numbers separated by dots and compares number by number:
   `2.10.0` is above `2.9.0`, and a missing number is 0 (`2.3` is `2.3.0`).
@@ -162,14 +163,15 @@ highest-priority matching condition that has one, else the default:
 
 ```sql
 select remote_config_fetch('{"platform": "ios"}');
--- {"values": {"welcome_text": "Hello from your phone"}, "version": 3, "next_change_at": null}
+-- {"values": {"welcome_text": "Hello from your phone"}, "version": 3, "experiments": [], "next_change_at": null}
 
 select remote_config_fetch('{"platform": "web"}');
--- {"values": {"welcome_text": "Hello from Supabase"}, "version": 3, "next_change_at": null}
+-- {"values": {"welcome_text": "Hello from Supabase"}, "version": 3, "experiments": [], "next_change_at": null}
 ```
 
 Beside `values`, the answer has the config `version`, which goes up with
-every change ([History and rollback](history-and-rollback.md)), and
-`next_change_at`, the next moment a time condition changes the values, or
-`null`. The values sit under their own key, so a parameter can have any name,
-`version` included.
+every change ([History and rollback](history-and-rollback.md)),
+`experiments`, the keys of the parameters marked as
+[experiments](experiments.md), and `next_change_at`, the next moment a time
+condition changes the values, or `null`. The values sit under their own key,
+so a parameter can have any name, `version` included.
