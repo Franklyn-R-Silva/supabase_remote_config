@@ -3,6 +3,7 @@ description: >-
   Remote Config and feature flags for Flutter on Supabase: in-code defaults,
   typed getters and the last activated values cached offline.
 version: 0.1.0-dev
+homepage: https://devfrs.com
 repository: https://github.com/Franklyn-R-Silva/supabase_remote_config
 issue_tracker: https://github.com/Franklyn-R-Silva/supabase_remote_config/issues
 topics:
