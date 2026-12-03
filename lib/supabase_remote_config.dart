@@ -39,10 +39,12 @@ class RemoteConfig {
     this._minimumFetchInterval,
     this._fetchTimeout,
     this._prefs,
+    this._installId,
     this._active,
   );
 
   static const _cacheKey = 'supabase_remote_config.active';
+  static const _installIdKey = 'supabase_remote_config.install_id';
 
   final SupabaseClient _client;
   final Map<String, Object?> _defaults;
@@ -51,6 +53,8 @@ class RemoteConfig {
   final Duration _fetchTimeout;
   // Null when the store could not be read: the app runs without a cache.
   final SharedPreferences? _prefs;
+  // Who this install is for rollouts when nobody is signed in.
+  final String _installId;
   Map<String, Object?> _active;
   Map<String, Object?>? _fetched;
   // Monotonic, so a device clock set back cannot stop fetches.
@@ -72,10 +76,11 @@ class RemoteConfig {
   /// offline with them, and returns without touching the network. It never
   /// throws: an unreadable cache starts from the defaults.
   ///
-  /// [appVersion] is sent to `remote_config_fetch` with the platform and the
-  /// device locale. [fetch] does nothing while the last successful fetch is
-  /// younger than [minimumFetchInterval]; the first fetch after launch always
-  /// goes out. A fetch that takes longer than [fetchTimeout] fails.
+  /// [appVersion] is sent to `remote_config_fetch` with the platform, the
+  /// device locale and a random install id, which rollouts use for devices
+  /// that nobody is signed in on. [fetch] does nothing while the last
+  /// successful fetch is younger than [minimumFetchInterval]; the first fetch
+  /// after launch always goes out. A fetch that takes longer than [fetchTimeout] fails.
   ///
   /// Calls `WidgetsFlutterBinding.ensureInitialized()`, so it can run before
   /// `runApp`.
@@ -104,8 +109,31 @@ class RemoteConfig {
       minimumFetchInterval,
       fetchTimeout,
       prefs,
+      await _loadInstallId(prefs),
       cached ?? {},
     );
+  }
+
+  /// The id made on first launch and kept in [prefs]: 128 random bits as hex.
+  /// A store that cannot be read or written leaves an id for this run only.
+  static Future<String> _loadInstallId(SharedPreferences? prefs) async {
+    try {
+      final saved = prefs?.getString(_installIdKey);
+      if (saved != null && saved.isNotEmpty) return saved;
+    } catch (_) {
+      // Made again below.
+    }
+    final random = Random.secure();
+    final id = [
+      for (var i = 0; i < 16; i++)
+        random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ].join();
+    try {
+      await prefs?.setString(_installIdKey, id);
+    } catch (_) {
+      // Best effort: it is the same id until the app closes.
+    }
+    return id;
   }
 
   /// The cached values, if they were saved for this project and user.
@@ -178,6 +206,7 @@ class RemoteConfig {
               'app_version': _appVersion,
               'locale': WidgetsBinding.instance.platformDispatcher.locale
                   .toLanguageTag(),
+              'install_id': _installId,
             },
           },
         )

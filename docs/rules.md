@@ -34,10 +34,11 @@ A rule is a jsonb object with exactly one key:
 | `{"platform": {"in": ["android", "ios"]}}` | the device's platform is one of the strings |
 | `{"all": [rule, ...]}` | every rule in the list matches; `{"all": []}` matches every device |
 | `{"any": [rule, ...]}` | at least one rule matches; `{"any": []}` never matches |
+| `{"rollout": {"salt": "new_ui", "percent": 10}}` | the device is in the first 10% of users, see [Rollouts](#rollouts) |
 | anything else | never |
 
-These three are all there is today. App version, locale, user and date come
-with [#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3).
+The header of `supabase/remote_config.sql` lists every rule, the ones on app
+version, locale, country, user and date included.
 
 Anything else is false on purpose: an unknown operator, an extra key, a
 wrong shape or a missing context. A rule this version does not understand
@@ -51,6 +52,29 @@ select remote_config_rule_matches('{"platform": {"in": ["ios"]}}', '{"platform":
 
 The client sends `platform` as `android`, `ios`, `macos`, `windows`, `linux`
 or `web`. On the web it is always `web`, whatever the operating system.
+
+## Rollouts
+
+A rollout turns a feature on for a share of your users, and the same users
+keep it. Each user gets a bucket from 0 to 9999, made by hashing the `salt`
+with their id (md5), and the rule matches when the bucket is below
+`percent * 100`. So a user who is in at 10% is still in at 20%, and nobody
+flips back and forth between sessions.
+
+The id is the signed-in user's, read from the JWT, so it follows the person
+across devices. Signed out, it is the `install_id` the client sends: a random
+id made on first launch and kept in `shared_preferences`, so it changes when
+the app is reinstalled or its data is cleared. With neither, the rule never
+matches, not even at 100%.
+
+The `salt` names the rollout. Use one salt for the life of a rollout, and a
+new one for the next rollout, so it does not pick the same users first. A
+`percent` is a number from 0 to 100, and the finest step is 0.01. A rollout
+built any other way is refused when you save the condition.
+
+A client can send any `install_id` it likes, like any other context value,
+so do not use a rollout to guard something sensitive (see
+[Security model](security.md)).
 
 ## Conditional values
 
@@ -99,6 +123,24 @@ values ('android', 20, '{"platform": {"in": ["android"]}}');
 
 insert into remote_config_conditional_values (parameter_key, condition_name, value_type, value)
 values ('payments_enabled', 'android', 'boolean', 'false');
+```
+
+**A gradual rollout.** Show the new home to 5% of users, then widen it. The
+users in at 5% stay in:
+
+```sql
+insert into remote_config_parameters (key, value_type, default_value)
+values ('new_home', 'boolean', 'false');
+
+insert into remote_config_conditions (name, priority, rule)
+values ('new_home_rollout', 30, '{"rollout": {"salt": "new_home", "percent": 5}}');
+
+insert into remote_config_conditional_values (parameter_key, condition_name, value_type, value)
+values ('new_home', 'new_home_rollout', 'boolean', 'true');
+
+update remote_config_conditions
+   set rule = '{"rollout": {"salt": "new_home", "percent": 25}}'
+ where name = 'new_home_rollout';
 ```
 
 **A maintenance banner.** A `json` parameter carries several fields at once:

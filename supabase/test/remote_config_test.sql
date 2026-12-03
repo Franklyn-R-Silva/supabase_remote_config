@@ -639,6 +639,112 @@ end
 $$;
 delete from public.remote_config_user_lists;
 
+\echo '== rollout: a stable bucket from the id, the same users when percent grows, other users for another salt'
+do $$
+declare
+  v_claims jsonb;
+  v_n      integer := 0;
+  v_ids    record;
+begin
+  -- The buckets of these ids were worked out apart from the script (md5 of
+  -- 'welcome:install-1', its first 8 hex digits as a number, mod 10000), so
+  -- a change to the hash fails here: install-1 is in bucket 1709, install-3
+  -- in 7325, and the user aaaaaaaa-... in 1976. The line is bucket < percent
+  -- * 100: 17.09 leaves install-1 out and 17.1 lets it in. The id is case
+  -- sensitive: Install-1 is in bucket 246.
+  foreach v_claims in array array[null, '{"role": "anon"}']::jsonb[] loop
+    perform test.jwt(v_claims);
+    call test.rules($j$[
+      [{"rollout": {"salt": "welcome", "percent": 17.09}}, {"install_id": "install-1"}, false],
+      [{"rollout": {"salt": "welcome", "percent": 17.1}},  {"install_id": "install-1"}, true],
+      [{"rollout": {"salt": "welcome", "percent": 17.1}},  {"install_id": "install-1"}, true],
+      [{"rollout": {"salt": "welcome", "percent": 100}},   {"install_id": "install-3"}, true],
+      [{"rollout": {"salt": "welcome", "percent": 73.25}}, {"install_id": "install-3"}, false],
+      [{"rollout": {"salt": "welcome", "percent": 73.26}}, {"install_id": "install-3"}, true],
+      [{"rollout": {"salt": "welcome", "percent": 0}},     {"install_id": "install-1"}, false],
+      [{"rollout": {"salt": "other", "percent": 17.1}},    {"install_id": "install-1"}, false],
+      [{"rollout": {"salt": "welcome", "percent": 2.46}},  {"install_id": "Install-1"}, false],
+      [{"rollout": {"salt": "welcome", "percent": 2.47}},  {"install_id": "Install-1"}, true],
+      [{"rollout": {"salt": "welcome", "percent": 2.47}},  {"install_id": "install-1"}, false],
+
+      [{"rollout": {"salt": "welcome", "percent": 100}}, {}, false],
+      [{"rollout": {"salt": "welcome", "percent": 100}}, null, false],
+      [{"rollout": {"salt": "welcome", "percent": 100}}, {"install_id": null}, false],
+      [{"rollout": {"salt": "welcome", "percent": 100}}, {"install_id": ""}, false],
+      [{"rollout": {"salt": "welcome", "percent": 100}}, {"install_id": 1}, false],
+      [{"rollout": {"salt": "welcome", "percent": 100}}, {"install_id": true}, false],
+      [{"rollout": {"salt": "welcome", "percent": 100}}, {"install_id": ["install-1"]}, false],
+      [{"rollout": {"salt": "welcome", "percent": 100}}, {"install_id": {"id": "install-1"}}, false],
+      [{"rollout": {"salt": "welcome", "percent": 100}}, {"user": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}, false],
+
+      [{"rollout": {"salt": "welcome", "percent": 101}},             {"install_id": "install-1"}, false],
+      [{"rollout": {"salt": "welcome", "percent": "100"}},           {"install_id": "install-1"}, false],
+      [{"rollout": {"salt": "", "percent": 100}},                    {"install_id": "install-1"}, false],
+      [{"rollout": {"percent": 100}},                                {"install_id": "install-1"}, false],
+      [{"rollout": {"salt": "welcome", "percent": 100, "x": 1}},     {"install_id": "install-1"}, false],
+      [{"all": [{"rollout": {"salt": "welcome", "percent": 100}}]},  {"install_id": "install-1"}, true]
+    ]$j$);
+  end loop;
+
+  -- Signed in: the user's id, and what the context says about itself does not
+  -- matter. install-1 would be in at 17.1, the user (bucket 1976) is not.
+  perform test.jwt('{"sub": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}');
+  call test.rules($j$[
+    [{"rollout": {"salt": "welcome", "percent": 19.76}}, {}, false],
+    [{"rollout": {"salt": "welcome", "percent": 19.77}}, {}, true],
+    [{"rollout": {"salt": "welcome", "percent": 17.1}},  {"install_id": "install-1"}, false],
+    [{"rollout": {"salt": "welcome", "percent": 19.77}}, {"install_id": "install-3"}, true],
+    [{"rollout": {"salt": "welcome", "percent": 19.77}}, {"user": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}, true],
+    [{"rollout": {"salt": "welcome", "percent": 101}},   {}, false]
+  ]$j$);
+
+  -- Many users, one install_id for all of them: only the JWT can tell them apart.
+  for i in 1..1000 loop
+    perform test.jwt(jsonb_build_object('sub', md5('u' || i)::uuid));
+    v_n := v_n + public.remote_config_rule_matches('{"rollout": {"salt": "a", "percent": 50}}', '{"install_id": "same"}')::integer;
+  end loop;
+  assert v_n between 450 and 550, format('%s of 1000 users in at 50 percent', v_n);
+  perform test.jwt(null);
+
+  -- 10,000 installs: about the share asked for, the same ones again, a larger
+  -- share has all of them, and another salt is another 10%, so about 1% are in both.
+  select count(*) filter (where a10) as a10,
+         count(*) filter (where a10 <> a10_again) as unstable,
+         count(*) filter (where a20) as a20,
+         count(*) filter (where a10 and not a20) as lost,
+         count(*) filter (where b10) as b10,
+         count(*) filter (where a10 and b10) as both
+    into v_ids
+    from (select public.remote_config_rule_matches('{"rollout": {"salt": "a", "percent": 10}}', c) as a10,
+                 public.remote_config_rule_matches('{"rollout": {"salt": "a", "percent": 10}}', c) as a10_again,
+                 public.remote_config_rule_matches('{"rollout": {"salt": "a", "percent": 20}}', c) as a20,
+                 public.remote_config_rule_matches('{"rollout": {"salt": "b", "percent": 10}}', c) as b10
+            from (select jsonb_build_object('install_id', 'id-' || i) as c from generate_series(1, 10000) i) x) m;
+  assert v_ids.a10 between 900 and 1100, format('%s of 10000 in at 10 percent', v_ids.a10);
+  assert v_ids.unstable = 0, 'the same id and salt give the same answer';
+  assert v_ids.a20 between 1800 and 2200, format('%s of 10000 in at 20 percent', v_ids.a20);
+  assert v_ids.lost = 0, 'raising percent keeps everyone who was in';
+  assert v_ids.b10 between 900 and 1100, format('%s of 10000 in at 10 percent, salt b', v_ids.b10);
+  assert v_ids.both between 50 and 150, format('%s in both salts, about 100 if they are independent', v_ids.both);
+end
+$$;
+
+-- End to end, as an app that is signed out calls it.
+insert into public.remote_config_parameters (key, value_type, default_value) values ('rolled_out', 'boolean', 'false');
+insert into public.remote_config_conditions (name, priority, rule)
+  values ('e2e_rollout', 95, '{"rollout": {"salt": "welcome", "percent": 17.1}}');
+insert into public.remote_config_conditional_values (parameter_key, condition_name, value_type, value)
+  values ('rolled_out', 'e2e_rollout', 'boolean', 'true');
+do $$
+begin
+  assert public.remote_config_fetch('{"install_id": "install-1"}') -> 'values' ->> 'rolled_out' = 'true', 'install-1 is in';
+  assert public.remote_config_fetch('{"install_id": "install-3"}') -> 'values' ->> 'rolled_out' = 'false', 'install-3 is out';
+  assert public.remote_config_fetch('{}') -> 'values' ->> 'rolled_out' = 'false', 'no id is out';
+end
+$$;
+delete from public.remote_config_conditions where name = 'e2e_rollout';
+delete from public.remote_config_parameters where key = 'rolled_out';
+
 -- =============================================================================
 -- The check on conditions.rule
 -- =============================================================================
@@ -660,7 +766,9 @@ begin
     {"user": {"in": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"]}},
     {"user_list": "beta_testers"}, {"signed_in": true}, {"signed_in": false},
     {"time": {"after": "2026-12-24T00:00:00Z"}}, {"time": {"before": "2027-01-02T00:00:00+02:00"}},
-    {"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}}
+    {"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}},
+    {"rollout": {"salt": "new_ui", "percent": 10}}, {"rollout": {"salt": "x", "percent": 0}},
+    {"rollout": {"salt": "x", "percent": 100}}, {"rollout": {"salt": "x", "percent": 12.5}}
   ]$j$) loop
     insert into public.remote_config_conditions (name, priority, rule) values ('valid', 999, r);
     assert public.remote_config_rule_valid(r), format('%s is valid', r);
@@ -696,7 +804,16 @@ begin
     {"time": {"after": "2026-12-24T00:00:00Z", "x": 1}}, {"time": {"after": "2026-12-24"}},
     {"time": {"after": "2026-12-24T00:00:00"}}, {"time": {"after": "2026-12-32T00:00:00Z"}},
     {"time": {"after": "yesterday"}}, {"time": {"after": 1}}, {"time": {"after": null}},
-    {"time": {"after": "2026-12-24T00:00:00Z", "before": "tomorrow"}}
+    {"time": {"after": "2026-12-24T00:00:00Z", "before": "tomorrow"}},
+    {"rollout": {}}, {"rollout": 10}, {"rollout": "new_ui"}, {"rollout": ["new_ui", 10]}, {"rollout": null},
+    {"rollout": {"salt": "x"}}, {"rollout": {"percent": 10}}, {"rollout": {"salt": "", "percent": 10}},
+    {"rollout": {"salt": 1, "percent": 10}}, {"rollout": {"salt": null, "percent": 10}},
+    {"rollout": {"salt": ["x"], "percent": 10}}, {"rollout": {"salt": "x", "percent": "10"}},
+    {"rollout": {"salt": "x", "percent": null}}, {"rollout": {"salt": "x", "percent": true}},
+    {"rollout": {"salt": "x", "percent": [10]}}, {"rollout": {"salt": "x", "percent": -1}},
+    {"rollout": {"salt": "x", "percent": 100.01}}, {"rollout": {"salt": "x", "percent": 101}},
+    {"rollout": {"salt": "x", "percent": 10, "x": 1}}, {"rollout": {"salt": "x", "pct": 10}},
+    {"rollout": {"salt": "x", "percent": 10}, "platform": {"in": ["ios"]}}
   ]$j$) loop
     perform test.expect_error(format($q$insert into public.remote_config_conditions (name, priority, rule)
                                          values ('invalid', 999, %L)$q$, r), '23514');
