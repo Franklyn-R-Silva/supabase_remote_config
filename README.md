@@ -37,14 +37,23 @@ keeps the getter names.
 
 ## Features
 
-- **Values in your own Postgres** — three tables, edited in Supabase Studio or
+- **Values in your own Postgres** — a few tables, edited in Supabase Studio or
   with SQL. They are in your backups, they ship in a migration, and you query
   them like the rest of your data.
 - **Resolved on the server** — the app makes one call,
   `remote_config_fetch(context)`, and gets back only its own values. The rules
   never reach the device.
-- **Conditions with priorities** — a rule the database does not understand
-  never matches, instead of matching every device.
+- **Conditions with priorities** — on platform, app version, locale, country,
+  signed-in user, user list and date, combined with `all` and `any`. A rule the
+  database does not understand is refused when you save it, and never matches
+  instead of matching every device.
+- **Percentage rollouts** — a stable hash of the user, so raising 10% to 25%
+  keeps everyone who was already in.
+- **Live updates** — opt in with `onConfigUpdated`: apps fetch again when a
+  config table changes, or when a time window starts or ends. No config
+  travels over the socket.
+- **History and rollback** — every change is recorded with who made it and
+  when, and `remote_config_rollback(version)` restores an earlier version.
 - **Fetch, then activate** — like Firebase, so values change when the app
   decides, not in the middle of a screen.
 - **Typed getters that never throw** — a missing value or one of the wrong type
@@ -53,6 +62,8 @@ keeps the getter names.
   Supabase project and signed-in user.
 - **Bounded network use** — a minimum fetch interval, a timeout, and
   overlapping fetches that share one request.
+- **A fake for your tests** — `FakeRemoteConfig`, in memory, with no network
+  and no disk.
 - **Locked down** — row level security on with no policies; the fetch function
   is the only thing a client can call.
 
@@ -118,7 +129,7 @@ it, plus Google Analytics for audiences, only to read a few values.
 
 | You want | Enough on its own | `supabase_remote_config` adds |
 |---|---|---|
-| One global on/off switch | A one-row table with a `select` policy | Typed defaults, an offline cache, values per platform, fetch then activate |
+| One global on/off switch | A one-row table with a `select` policy | Typed defaults, an offline cache, values per platform, version, user or share of users, fetch then activate |
 | Remote Config in an app that already runs on Firebase | [`firebase_remote_config`](https://pub.dev/packages/firebase_remote_config) | The config in your Postgres, next to your data |
 | A force-update screen | [`app_version_gate_supabase`](https://pub.dev/packages/app_version_gate_supabase), [`update_checker_plus`](https://pub.dev/packages/update_checker_plus) | Only the rule (a `min_app_version` parameter), not the screen |
 
@@ -138,6 +149,13 @@ so a screen never changes under the user's finger; both `activate()` and
 class, not a singleton: keep the instance and pass it where you need it.
 → [The client API](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md)
 
+To pick up changes while the app runs, listen to `config.onConfigUpdated`, a
+stream of the keys that changed, and `activate()` when it suits the app
+([live updates](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md#live-updates)).
+In tests, pass a `FakeRemoteConfig` from
+`package:supabase_remote_config/testing.dart`
+([testing](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md#testing)).
+
 ## Targeting
 
 A parameter has a default. A condition is a rule with a priority. A conditional
@@ -152,20 +170,29 @@ insert into remote_config_conditional_values (parameter_key, condition_name, val
 values ('welcome_text', 'mobile', 'string', '"Hello from your phone"');
 
 select remote_config_fetch('{"platform": "ios"}');
--- {"values": {"welcome_text": "Hello from your phone"}}
+-- {"values": {"welcome_text": "Hello from your phone"}, "version": 3, "next_change_at": null}
 ```
 
 | Rule | Matches when |
 |---|---|
 | `{"platform": {"in": ["android", "ios"]}}` | The device's platform is one of the strings |
-| `{"all": [rule, ...]}` | Every rule in the list matches |
-| `{"any": [rule, ...]}` | At least one rule in the list matches |
-| Anything else | Never: an unknown operator, a wrong shape or a missing context fails closed |
+| `{"app_version": {">=": "2.3.0"}}` | The app's version passes the comparison with a version: `=`, `!=`, `<`, `<=`, `>` or `>=` |
+| `{"locale": {"in": ["pt-BR", "en"]}}` | The device's locale, or its language, is one of the tags |
+| `{"country": {"in": ["BR"]}}` | The region of the device's locale is one of the codes |
+| `{"user": {"in": ["<uuid>"]}}` | The signed-in user is one of these ids |
+| `{"user_list": "beta_testers"}` | The signed-in user is in that list |
+| `{"signed_in": true}` | Someone is signed in (`false`: nobody is) |
+| `{"time": {"after": "...", "before": "..."}}` | Now, on the database clock, is in the window |
+| `{"rollout": {"salt": "new_ui", "percent": 10}}` | The user is in a stable 10% of users |
+| `{"all": [rule, ...]}`, `{"any": [rule, ...]}` | Every rule matches, or at least one does |
 
-A check constraint keeps every value to its parameter's type (`string`,
-`number`, `boolean` or `json`), so a typo is caught when you save it, not on the
-device. → [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md),
-with recipes for a kill switch, a per-platform switch and a maintenance banner.
+A rule the database does not understand is refused when you save it, and one
+that needs something the client did not send never matches. A check constraint
+also keeps every value to its parameter's type (`string`, `number`, `boolean`
+or `json`), so a typo is caught when you save it, not on the device.
+→ [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md) ·
+[Recipes](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/recipes.md):
+a kill switch, a gradual rollout, maintenance mode and an A/B test.
 
 ## Configuration
 
@@ -189,9 +216,11 @@ Everything is an argument of `RemoteConfig.initialize`:
 - They **can call `remote_config_fetch`**, a `security definer` function that
   returns the resolved values for the context they send. Nothing else.
 - **The context is claimed by the client.** Anyone with your anon key can ask
-  for any platform, so treat every value as public and never gate anything
-  sensitive on a condition.
+  for any platform, version or locale, so treat every value as public and never
+  gate anything sensitive on a condition. The user rules read the JWT and `time`
+  reads the database clock, and a client cannot fake those.
 - `service_role` has full access, for seeding scripts, CI and edge functions.
+  It is also the only role that can read the history and roll back.
 
 Supabase's Security Advisor flags `remote_config_fetch` as a security definer
 function `anon` can execute. That is expected: it is the only way in.
@@ -202,12 +231,14 @@ function `anon` can execute. That is expected: it is the only way in.
 | | |
 |---|---|
 | [Getting started](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/getting-started.md) | Installing, running the SQL in the SQL editor or as a migration, the first parameter |
-| [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md) | Value types, conditions and priorities, the rule format, how a value is chosen, recipes |
-| [The client API](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md) | `initialize`, the getters, `getSource`, fetch and activate, when to fetch, the interval |
+| [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md) | Value types, conditions and priorities, every rule, rollouts, how a value is chosen |
+| [Recipes](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/recipes.md) | A kill switch, a gradual rollout, maintenance mode and an A/B test, as SQL and Dart to copy |
+| [The client API](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md) | `initialize`, the getters, `getSource`, fetch and activate, when to fetch, the interval, live updates, testing |
+| [History and rollback](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/history-and-rollback.md) | Who changed what, `remote_config_rollback`, `history_keep`, what is not recorded |
 | [Offline and caching](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/offline-and-caching.md) | What is cached, per project and user, and what happens when storage fails |
 | [Error handling](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/error-handling.md) | Every exception `fetch()` throws, and what to do about it |
 | [Security model](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/security.md) | What clients can and cannot do, the claimed context, `service_role` |
-| [Coming from Firebase Remote Config](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/migrating-from-firebase.md) | The API side by side, how to switch |
+| [Coming from Firebase Remote Config](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/migrating-from-firebase.md) | The API side by side, how to switch, what is still missing |
 
 **With an AI assistant:** point the agent at
 [`llms.txt`](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/llms.txt),
@@ -219,7 +250,10 @@ guessing.
 `fetch`, `activate`, `fetchAndActivate` and the typed getters keep their names
 and meaning; `setDefaults` and `setConfigSettings` become arguments of
 `initialize`, and `getValue(key).source` becomes `getSource(key)`. The
-conditions move from the Firebase console to rows in your Postgres.
+conditions move from the Firebase console to rows in your Postgres. Conditions
+on platform, version, locale, user and date, percentage rollouts, live updates
+and history with rollback are here; A/B experiments, with variants and
+exposure logging, are still to come.
 → [The API side by side, and how to switch](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/migrating-from-firebase.md)
 
 ## FAQ
@@ -234,8 +268,9 @@ it as it is.
 ### I changed a value and the app still shows the old one
 
 The app has to fetch and then activate, and `fetch()` goes out at most once per
-`minimumFetchInterval` (the first fetch after launch always does). While you
-develop, drop the interval:
+`minimumFetchInterval` (the first fetch after launch always does). An app that
+listens to `onConfigUpdated` fetches by itself when a config table changes.
+While you develop, drop the interval:
 
 ```dart
 minimumFetchInterval: kDebugMode ? Duration.zero : const Duration(hours: 1),
@@ -264,6 +299,13 @@ cache on the device is not encrypted. Treat every value as public.
 It delivers the rule, not the screen: a `min_app_version` string parameter and
 a version check in the app cover it.
 
+### Can I undo a change?
+
+Yes. Every change is recorded with a version, and as `service_role` or in the
+SQL editor, `select remote_config_rollback(41);` restores the config as it was
+after version 41.
+→ [History and rollback](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/history-and-rollback.md)
+
 ### Is there an admin UI?
 
 Supabase Studio is the editor: the Table Editor for rows, the SQL editor for
@@ -276,15 +318,11 @@ the tests on 3.35.0, on the current stable and on beta.
 
 ## Roadmap
 
-Tracked in the [0.1.0 plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1):
-conditions on app version, locale, user and date
-([#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3)),
-percentage rollouts ([#4](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/4)),
-A/B experiments ([#5](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/5)),
-live updates over Realtime ([#7](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/7)),
-a refresh when a time window starts or ends ([#10](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/10)),
-a testing fake ([#11](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/11)),
-and config history with rollback ([#13](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/13)).
+Tracked in the [0.1.0 plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1).
+What is left: A/B experiments, with variants and exposure logging
+([#5](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/5)),
+and the first release
+([#19](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/19)).
 
 ## Contributing
 
