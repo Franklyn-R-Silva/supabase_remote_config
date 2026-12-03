@@ -8,16 +8,25 @@ What clients can and cannot do, with the anon or authenticated key:
   `remote_config_settings`, `remote_config_rollback` and
   `remote_config_prune_history` are for `service_role` only
   ([History and rollback](history-and-rollback.md)).
+- **They cannot read the exposures.** `remote_config_exposures`,
+  `remote_config_experiment_results` and `remote_config_prune_exposures` are
+  for `service_role` only ([Experiments](experiments.md)).
 - **They cannot evaluate rules directly.** `remote_config_rule_matches` is
   revoked from them.
 - **They can call `remote_config_fetch`**, and get the resolved values for
   the context they send, with the config version and `next_change_at`.
-  Nothing else.
+- **They can call `remote_config_log_exposures`**, which records that a user
+  or install saw a value of an experiment. It writes, never reads, keeps only
+  values the parameter can have and at most 100 rows per user a day, and takes
+  the install id from the caller, so the counts can still be forged (see
+  [Experiments](experiments.md#trust)).
 - **They can receive the "changed" signal and cannot send it.** For
   [live updates](client-api.md#live-updates), a Realtime policy lets `anon`
   and `authenticated` listen on the private `remote_config` topic, and there is
   no policy to send on it, so no one can fake the signal. It is empty: no
   config travels over the socket.
+
+Nothing else is open to them.
 
 `remote_config_fetch` is a `security definer` function: it runs as its owner
 so it can read the tables the caller cannot. Supabase's Security Advisor

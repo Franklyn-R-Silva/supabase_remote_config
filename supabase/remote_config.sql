@@ -6,7 +6,7 @@
 -- the new tables before they are locked down.
 --
 -- Parameters, conditions, conditional values and user lists live in the four
--- tables below, edited in Supabase Studio. anon and authenticated cannot read
+-- config tables below, edited in Supabase Studio. anon and authenticated cannot read
 -- or write them: the app calls remote_config_fetch(context), which evaluates
 -- the conditions here and returns only the resolved values, so targeting rules
 -- never reach the device. service_role (server code with the secret key) can
@@ -21,7 +21,7 @@
 --   values ('welcome_text', 'ios', 'string', '"Hello, iPhone"');
 --
 --   select remote_config_fetch('{"platform": "ios"}');
---   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3, "next_change_at": null}
+--   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3, "next_change_at": null, "experiments": []}
 --
 -- Value types: 'string', 'number', 'boolean' (the jsonb of that type) and
 -- 'json' (an object or an array).
@@ -85,6 +85,9 @@
 --                                          matches when the bucket is below percent * 100.
 --                                          percent is a number from 0 to 100, the salt a
 --                                          non-empty string
+--   {"rollout": {"salt": "new_ui", "from": 50, "percent": 100}}
+--                                          a slice: from * 100 <= bucket < percent * 100.
+--                                          from is optional (0), a number from 0 to percent
 --
 -- Versions have one to four numbers separated by dots and compare number by
 -- number: 2.10.0 is above 2.9.0, and a missing number is 0 (2.3 is 2.3.0).
@@ -98,6 +101,24 @@
 -- already in. Another salt picks other users. The id is the signed-in user's
 -- (the JWT's sub, whatever its shape), else the context's "install_id" string;
 -- with neither the rule is false, even at 100.
+--
+-- Experiments: slices of one salt that do not overlap put no one in two
+-- groups. An experiment is a parameter with experiment set to true, and one
+-- condition per variant, each with its value:
+--   {"rollout": {"salt": "checkout", "percent": 50}}               control
+--   {"rollout": {"salt": "checkout", "from": 50, "percent": 100}}  treatment
+-- fetch returns the keys of these parameters as "experiments". An app that
+-- reads one calls remote_config_log_exposures({"<key>": <value>}, install_id),
+-- which records that this user (else this install) saw the value, once a day,
+-- and remote_config_experiment_results counts them (service_role only). The
+-- client sends the install id, so exposures can be forged: they count who saw
+-- what for a decision, they prove nothing. Only a value the parameter can have
+-- (its default or a conditional value) is kept, and a unit logs at most 100
+-- rows a day.
+-- Exposures older than exposures_keep_days (remote_config_settings, default
+-- 90) are deleted by remote_config_prune_exposures(), service_role only. Where
+-- pg_cron exists this script schedules it daily as the job
+-- 'remote_config_prune_exposures'; elsewhere call it yourself.
 --
 -- Who says what: platform, app_version and locale come from the context, which
 -- is whatever the client sends, so a user can fake them. user, user_list and
@@ -189,6 +210,9 @@ create table if not exists public.remote_config_user_lists (
   primary key (list, user_id)
 );
 
+-- Added after the table, so that installs from before experiments get it too.
+alter table public.remote_config_parameters add column if not exists experiment boolean not null default false;
+
 -- No policies on purpose: only remote_config_fetch reads these tables.
 alter table public.remote_config_parameters enable row level security;
 alter table public.remote_config_conditions enable row level security;
@@ -205,6 +229,80 @@ grant select, insert, update, delete
   to service_role;
 
 -- =============================================================================
+-- Exposures
+-- =============================================================================
+
+-- Who saw which value of an experiment, once a day. No foreign key: deleting
+-- a parameter keeps its results. Not a config table: no history and no live
+-- updates, since apps write to it.
+create table if not exists public.remote_config_exposures (
+  id            bigint generated always as identity primary key,
+  parameter_key text not null,
+  value         jsonb not null,
+  -- The signed-in user, else the install id.
+  unit          text not null,
+  seen_on       date not null default (now() at time zone 'UTC')::date,
+  seen_at       timestamptz not null default now(),
+  unique (parameter_key, value, unit, seen_on)
+);
+
+alter table public.remote_config_exposures enable row level security;
+-- Apps write through remote_config_log_exposures. service_role reads the
+-- results and deletes old rows, and does no more.
+revoke all on table public.remote_config_exposures from public, anon, authenticated, service_role;
+revoke all on sequence public.remote_config_exposures_id_seq from public, anon, authenticated, service_role;
+grant select, delete on table public.remote_config_exposures to service_role;
+
+-- Units and rows (a unit counts once a day) for each value of each
+-- experiment. The caller's privileges apply, so it follows the table's.
+create or replace view public.remote_config_experiment_results with (security_invoker = true) as
+  select parameter_key, value, count(distinct unit) as units, count(*) as exposures
+    from public.remote_config_exposures
+   group by parameter_key, value;
+revoke all on table public.remote_config_experiment_results from public, anon, authenticated;
+grant select on table public.remote_config_experiment_results to service_role;
+
+-- Finds one unit's rows of a day, for the cap below.
+create index if not exists remote_config_exposures_unit_idx on public.remote_config_exposures (unit, seen_on);
+
+-- Records that this user saw these values: p_exposures is {"<key>": <value>,
+-- ...}. Only keys of experiment parameters are kept, and only a value the
+-- parameter can have: its default or one of its conditional values. The unit
+-- is the signed-in user, else p_install_id; with neither, nothing is logged.
+-- A unit counts once per value and day, and at most 100 rows a day: the rest
+-- are skipped, not refused. More than 50 keys in a call is refused.
+-- shortcut: calls of one unit that run at the same moment can pass the cap
+-- together, by at most 50 rows each; there is no lock to take them in turn.
+create or replace function public.remote_config_log_exposures(p_exposures jsonb, p_install_id text default null)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_unit text := coalesce(public.remote_config_user_id(), nullif(p_install_id, ''));
+begin
+  if jsonb_typeof(p_exposures) is distinct from 'object' then
+    raise exception 'exposures must be a JSON object' using errcode = '22023';
+  elsif (select count(*) from jsonb_object_keys(p_exposures)) > 50 then
+    raise exception 'at most 50 exposures per call' using errcode = '54000';
+  end if;
+
+  insert into public.remote_config_exposures (parameter_key, value, unit)
+  select e.key, e.value, v_unit
+    from jsonb_each(p_exposures) e
+    join public.remote_config_parameters p on p.key = e.key and p.experiment
+   where v_unit is not null
+     and (p.default_value = e.value
+          or exists (select from public.remote_config_conditional_values v
+                      where v.parameter_key = p.key and v.value = e.value))
+   limit greatest(100 - (select count(*) from public.remote_config_exposures x
+                          where x.unit = v_unit and x.seen_on = (now() at time zone 'UTC')::date), 0)
+  on conflict do nothing;
+end;
+$$;
+
+-- =============================================================================
 -- History tables
 -- =============================================================================
 
@@ -218,6 +316,9 @@ create table if not exists public.remote_config_settings (
   history_keep integer not null default 100 check (history_keep >= 1)
 );
 insert into public.remote_config_settings default values on conflict do nothing;
+-- How many days the exposures are kept, for remote_config_prune_exposures.
+alter table public.remote_config_settings
+  add column if not exists exposures_keep_days integer not null default 90 check (exposures_keep_days >= 1);
 
 create table if not exists public.remote_config_history (
   id         bigint generated always as identity primary key,
@@ -239,7 +340,7 @@ revoke all on table public.remote_config_settings, public.remote_config_history
   from public, anon, authenticated, service_role;
 revoke all on sequence public.remote_config_history_id_seq from public, anon, authenticated, service_role;
 grant select on table public.remote_config_settings, public.remote_config_history to service_role;
-grant update (history_keep) on table public.remote_config_settings to service_role;
+grant update (history_keep, exposures_keep_days) on table public.remote_config_settings to service_role;
 
 -- =============================================================================
 -- Rules
@@ -328,12 +429,16 @@ begin
                            or jsonb_typeof(value) <> 'string'
                            or public.remote_config_parse_time(value #>> '{}') is null);
   elsif v_op = 'rollout' then
-    -- {"salt": "<text>", "percent": <0 to 100>}, both. A case, not an and:
-    -- the cast must not run on a percent that is not a number.
-    return (select count(*) from jsonb_object_keys(v_arg)) = 2
+    -- {"salt": "<text>", "percent": <0 to 100>}, both, and "from": <0 to
+    -- percent> if you like. A case, not an and: the cast must not run on a
+    -- number that is not one.
+    return (select count(*) from jsonb_object_keys(v_arg)) = 2 + (v_arg ? 'from')::integer
        and coalesce(jsonb_typeof(v_arg -> 'salt') = 'string' and v_arg ->> 'salt' <> '', false)
        and case when jsonb_typeof(v_arg -> 'percent') = 'number'
-                then (v_arg ->> 'percent')::numeric between 0 and 100 else false end;
+                then (v_arg ->> 'percent')::numeric between 0 and 100 else false end
+       and case when not v_arg ? 'from' then true
+                when jsonb_typeof(v_arg -> 'from') = 'number' and jsonb_typeof(v_arg -> 'percent') = 'number'
+                then (v_arg ->> 'from')::numeric between 0 and (v_arg ->> 'percent')::numeric else false end;
   end if;
 
   -- {"in": ["<string>", ...]}; ids are uuids.
@@ -390,6 +495,7 @@ declare
   v_ver  integer[];
   v_want integer[];
   v_cmp  text;
+  v_bucket bigint;
 begin
   -- Before any recursion: a deep enough rule would exceed the stack depth.
   if p_depth > 32
@@ -448,9 +554,10 @@ begin
       -- The signed-in user, never the context's word for it; an empty
       -- install_id is no id. null || ... is null, so no id is false.
       v_text := coalesce(public.remote_config_user_id(), nullif(v_text, ''));
+      v_bucket := ('x' || left(md5((v_arg ->> 'salt') || ':' || v_text), 8))::bit(32)::bigint % 10000;
       return coalesce(
-        ('x' || left(md5((v_arg ->> 'salt') || ':' || v_text), 8))::bit(32)::bigint % 10000
-          < (v_arg ->> 'percent')::numeric * 100,
+        v_bucket >= coalesce((v_arg ->> 'from')::numeric, 0) * 100
+          and v_bucket < (v_arg ->> 'percent')::numeric * 100,
         false);
     when 'app_version' then
       v_ver := public.remote_config_parse_version(v_text);
@@ -496,12 +603,13 @@ alter table public.remote_config_conditions
 -- Fetch
 -- =============================================================================
 
--- {"values": {key: value, ...}, "version": n, "next_change_at": t} for every
--- parameter: the value of the highest-priority matching condition that has
--- one, else the default ({} without parameters), the config version they
--- belong to, and the nearest "time" bound still to come (see the header).
--- The map is wrapped so fields added next to "values" never collide with a
--- parameter key.
+-- {"values": {key: value, ...}, "version": n, "next_change_at": t,
+-- "experiments": [key, ...]} for every parameter: the value of the
+-- highest-priority matching condition that has one, else the default ({}
+-- without parameters), the config version they belong to, the nearest "time"
+-- bound still to come (see the header), and the sorted keys of the parameters
+-- that are experiments. The map is wrapped so fields added next to "values"
+-- never collide with a parameter key.
 create or replace function public.remote_config_fetch(p_context jsonb default '{}')
 returns jsonb
 language sql
@@ -531,7 +639,8 @@ as $$
                                 from (select public.remote_config_parse_time(b #>> '{}') as t
                                         from public.remote_config_conditions c,
                                              jsonb_path_query(c.rule, '$.**."time".*') b) bounds
-                               where t > now()))
+                               where t > now()),
+           'experiments', coalesce(jsonb_agg(p.key order by p.key collate "C") filter (where p.experiment), '[]'))
     from public.remote_config_parameters p;
 $$;
 
@@ -552,6 +661,23 @@ as $$
     delete from public.remote_config_history h
      using public.remote_config_settings s
      where h.version <= s.version - s.history_keep
+    returning 1)
+  select count(*) from gone
+$$;
+
+-- Deletes the exposures seen more than exposures_keep_days days ago (UTC
+-- days) and returns how many rows went. Scheduled daily where pg_cron exists
+-- (see the end of this script); elsewhere, call it yourself.
+create or replace function public.remote_config_prune_exposures()
+returns bigint
+language sql
+security definer
+set search_path = ''
+as $$
+  with gone as (
+    delete from public.remote_config_exposures e
+     using public.remote_config_settings s
+     where e.seen_on < (now() at time zone 'UTC')::date - s.exposures_keep_days
     returning 1)
   select count(*) from gone
 $$;
@@ -757,8 +883,10 @@ revoke all on function
   public.remote_config_user_id(),
   public.remote_config_rule_matches(jsonb, jsonb, integer),
   public.remote_config_fetch(jsonb),
+  public.remote_config_log_exposures(jsonb, text),
   public.remote_config_record_history(),
   public.remote_config_prune_history(),
+  public.remote_config_prune_exposures(),
   public.remote_config_rollback(bigint)
   from public, anon, authenticated;
 
@@ -770,9 +898,11 @@ grant execute on function
   public.remote_config_parse_time(text),
   public.remote_config_rule_valid(jsonb, integer)
   to service_role;
-grant execute on function public.remote_config_fetch(jsonb) to anon, authenticated, service_role;
+grant execute on function public.remote_config_fetch(jsonb), public.remote_config_log_exposures(jsonb, text)
+  to anon, authenticated, service_role;
 -- Only server code may undo or prune.
-grant execute on function public.remote_config_prune_history(), public.remote_config_rollback(bigint) to service_role;
+grant execute on function public.remote_config_prune_history(), public.remote_config_prune_exposures(),
+  public.remote_config_rollback(bigint) to service_role;
 
 -- =============================================================================
 -- Live updates
@@ -821,6 +951,26 @@ begin
   create policy "remote_config: clients receive changes"
     on realtime.messages for select to anon, authenticated
     using ((select realtime.topic()) = 'remote_config' and realtime.messages.extension = 'broadcast');
+end
+$install$;
+
+-- =============================================================================
+-- Retention of exposures
+-- =============================================================================
+
+-- Only where pg_cron is installed: plain Postgres has no cron schema. Run this
+-- script again after enabling it. The job has a fixed name and is replaced,
+-- so running the script again never makes a second one.
+do $install$
+begin
+  if to_regclass('cron.job') is null
+     or to_regprocedure('cron.schedule(text,text,text)') is null
+     or to_regprocedure('cron.unschedule(bigint)') is null then
+    return;
+  end if;
+
+  perform cron.unschedule(jobid) from cron.job where jobname = 'remote_config_prune_exposures';
+  perform cron.schedule('remote_config_prune_exposures', '23 3 * * *', 'select public.remote_config_prune_exposures()');
 end
 $install$;
 

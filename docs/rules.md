@@ -49,6 +49,7 @@ A rule is a jsonb object with exactly one key:
 | `{"signed_in": true}` | someone is signed in, an anonymous sign-in included; `false` matches when nobody is |
 | `{"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}}` | now is at or after `after` and before `before`; leave one out, not both |
 | `{"rollout": {"salt": "new_ui", "percent": 10}}` | the user is in the first 10%, see [Rollouts](#rollouts) |
+| `{"rollout": {"salt": "new_ui", "from": 50, "percent": 100}}` | the user is in the 50% to 100% slice, see [Rollouts](#rollouts) |
 
 Combine them with `all` and `any`:
 
@@ -120,6 +121,11 @@ with their id (md5), and the rule matches when the bucket is below
 flips back and forth between sessions. The hash is md5 so that it never
 changes between Postgres versions.
 
+An optional `from`, a number from 0 to `percent` (0 if left out), turns the
+rollout into a slice: the rule matches when the bucket is `from * 100` or more
+and below `percent * 100`. Slices of one salt that do not overlap never share a
+user, which is how [experiments](experiments.md) split users into variants.
+
 The id is the signed-in user's, read from the JWT, so it follows the person
 across devices. Signed out, it is the `install_id` the client sends: a random
 id made on first launch and kept in `shared_preferences`, so it changes when
@@ -130,9 +136,9 @@ after. With neither, the rule never matches, not even at 100%.
 The `salt` names the rollout. Use one salt for the life of a rollout, and a
 new one for the next rollout, so it does not pick the same users first. The
 same salt on two conditions gives the same users, which lets you split them
-into groups: see the [A/B recipe](recipes.md#an-ab-test). A `percent` is a
-number from 0 to 100, and the finest step is 0.01. A rollout built any other
-way is refused when you save the condition.
+into groups with `from`: see the [A/B recipe](recipes.md#an-ab-test). A
+`percent` is a number from 0 to 100, and the finest step is 0.01. A rollout
+built any other way is refused when you save the condition.
 
 A signed-out client can send any `install_id` it likes, like any other
 context value, so do not use a rollout to guard something sensitive (see
