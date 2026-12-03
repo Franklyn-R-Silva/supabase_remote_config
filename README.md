@@ -9,6 +9,7 @@
   <a href="https://flutter.dev"><img src="https://img.shields.io/badge/Flutter-%3E%3D3.35.0-blue" alt="Flutter SDK"></a>
   <a href="https://github.com/Franklyn-R-Silva/supabase_remote_config/actions/workflows/ci.yaml"><img src="https://github.com/Franklyn-R-Silva/supabase_remote_config/actions/workflows/ci.yaml/badge.svg" alt="CI"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/Franklyn-R-Silva/supabase_remote_config"><img src="https://api.scorecard.dev/projects/github.com/Franklyn-R-Silva/supabase_remote_config/badge" alt="OpenSSF Scorecard"></a>
+  <a href="https://www.bestpractices.dev/projects/17441"><img src="https://www.bestpractices.dev/projects/17441/badge" alt="OpenSSF Best Practices"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
 </p>
 
@@ -246,7 +247,9 @@ function `anon` can execute. That is expected: it is the only way in.
 **With an AI assistant:** point the agent at
 [`llms.txt`](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/llms.txt),
 an index of these pages, so it answers from the current API instead of
-guessing.
+guessing. The docs are also on
+[Context7](https://context7.com/franklyn-r-silva/supabase_remote_config), as
+`/franklyn-r-silva/supabase_remote_config`, for agents that use its MCP server.
 
 ## Coming from Firebase Remote Config
 
