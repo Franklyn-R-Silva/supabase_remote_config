@@ -7,7 +7,11 @@ What clients can and cannot do, with the anon or authenticated key:
 - **They cannot evaluate rules directly.** `remote_config_rule_matches` is
   revoked from them.
 - **They can call `remote_config_fetch`**, and get the resolved values for
-  the context they send. Nothing else.
+  the context they send.
+- **They can call `remote_config_log_exposures`**, which records that a user
+  or install saw a value of an experiment. It writes, never reads, and takes
+  the value and the install id from the caller, so the counts can be forged
+  (see [Experiments](experiments.md#trust)). Nothing else.
 
 `remote_config_fetch` is a `security definer` function: it runs as its owner
 so it can read the tables the caller cannot. Supabase's Security Advisor

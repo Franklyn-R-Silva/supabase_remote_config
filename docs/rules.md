@@ -35,6 +35,7 @@ A rule is a jsonb object with exactly one key:
 | `{"all": [rule, ...]}` | every rule in the list matches; `{"all": []}` matches every device |
 | `{"any": [rule, ...]}` | at least one rule matches; `{"any": []}` never matches |
 | `{"rollout": {"salt": "new_ui", "percent": 10}}` | the device is in the first 10% of users, see [Rollouts](#rollouts) |
+| `{"rollout": {"salt": "new_ui", "from": 50, "percent": 100}}` | the device is in the 50% to 100% slice of users, see [Rollouts](#rollouts) |
 | anything else | never |
 
 The header of `supabase/remote_config.sql` lists every rule, the ones on app
@@ -59,7 +60,11 @@ A rollout turns a feature on for a share of your users, and the same users
 keep it. Each user gets a bucket from 0 to 9999, made by hashing the `salt`
 with their id (md5), and the rule matches when the bucket is below
 `percent * 100`. So a user who is in at 10% is still in at 20%, and nobody
-flips back and forth between sessions.
+flips back and forth between sessions. An optional `from`, a number from 0 to
+`percent` (0 if left out), turns the rollout into a slice: the rule matches
+when the bucket is `from * 100` or more and below `percent * 100`. Slices of
+one salt that do not overlap never share a user, which is how
+[experiments](experiments.md) split users into variants.
 
 The id is the signed-in user's, read from the JWT, so it follows the person
 across devices. Signed out, it is the `install_id` the client sends: a random

@@ -14,6 +14,10 @@ import 'src/config_values.dart';
 
 export 'src/config_values.dart' show RemoteConfigSource;
 
+// What a fetch returns that the app keeps: the values, and which keys of them
+// are experiments.
+typedef _Cached = ({Map<String, Object?> values, Set<String> experiments});
+
 /// Parameters that `remote_config_fetch` resolves on Supabase, with in-code
 /// defaults and the last activated values cached on disk.
 ///
@@ -31,6 +35,10 @@ export 'src/config_values.dart' show RemoteConfigSource;
 ///
 /// To pick up changes while the app runs, listen to [onConfigUpdated] and
 /// activate when it suits the app.
+///
+/// Reading a key that the server marks as an experiment with a getter also
+/// tells the server which value this user saw, once per value, without ever
+/// failing the read.
 class RemoteConfig {
   RemoteConfig._(
     this._client,
@@ -41,6 +49,7 @@ class RemoteConfig {
     this._prefs,
     this._installId,
     this._active,
+    this._experiments,
   );
 
   static const _cacheKey = 'supabase_remote_config.active';
@@ -57,6 +66,13 @@ class RemoteConfig {
   final String _installId;
   Map<String, Object?> _active;
   Map<String, Object?>? _fetched;
+  // Which keys of the active and of the fetched values are experiments.
+  Set<String> _experiments;
+  Set<String>? _fetchedExperiments;
+  // The value of each experiment the app has read, as JSON, so that it is
+  // logged once; and the reads waiting to be sent.
+  final _exposed = <String, String>{};
+  final _pending = <String, Object?>{};
   // Monotonic, so a device clock set back cannot stop fetches.
   Stopwatch? _sinceFetch;
   // Whose values the last successful fetch returned.
@@ -97,7 +113,7 @@ class RemoteConfig {
     // The cache and the device locale need it, also where no channel does.
     WidgetsFlutterBinding.ensureInitialized();
     SharedPreferences? prefs;
-    Map<String, Object?>? cached;
+    _Cached? cached;
     try {
       prefs = await SharedPreferences.getInstance();
       cached = _decode(prefs.getString(_cacheKey), client);
@@ -113,7 +129,8 @@ class RemoteConfig {
       fetchTimeout,
       prefs,
       await _loadInstallId(prefs),
-      cached ?? {},
+      cached?.values ?? {},
+      cached?.experiments ?? {},
     );
   }
 
@@ -140,17 +157,25 @@ class RemoteConfig {
   }
 
   /// The cached values, if they were saved for this project and user.
-  static Map<String, Object?>? _decode(String? json, SupabaseClient client) =>
-      switch (json == null ? null : jsonDecode(json)) {
-        {
-          'project': final String project,
-          'user': final String? user,
-          'values': final Map<String, Object?> values,
-        }
-            when project == client.rest.url && user == _userOf(client) =>
-          _frozen(values),
-        _ => null,
-      };
+  static _Cached? _decode(String? json, SupabaseClient client) {
+    final cache = json == null ? null : jsonDecode(json);
+    if (cache case {
+      'project': final String project,
+      'user': final String? user,
+      'values': final Map<String, Object?> values,
+    } when project == client.rest.url && user == _userOf(client)) {
+      // A cache from before experiments has none; a list that is not of
+      // strings is not one this version wrote.
+      final keys = cache['experiments'] ?? const <Object?>[];
+      if (keys is List && keys.every((key) => key is String)) {
+        return (
+          values: _frozen(values),
+          experiments: Set.unmodifiable(keys.cast<String>()),
+        );
+      }
+    }
+    return null;
+  }
 
   // A read-only deep copy, shared with the testing fake: see config_values.
   static const _frozen = frozen;
@@ -224,6 +249,15 @@ class RemoteConfig {
         response,
       ),
     };
+    // Anything but a list of keys is no experiments: a script from before
+    // them does not send one.
+    _fetchedExperiments = switch (response['experiments']) {
+      final List<Object?> keys => {
+        for (final key in keys)
+          if (key is String) key,
+      },
+      _ => <String>{},
+    };
     // Anything but a timestamp schedules nothing.
     _nextChange = switch (response['next_change_at']) {
       final String at => DateTime.tryParse(at),
@@ -262,10 +296,16 @@ class RemoteConfig {
   /// the values are active, only the next launch starts without them.
   Future<bool> activate() async {
     final fetched = _fetched;
-    _fetched = null;
-    if (fetched == null || _lastUser != _userOf(_client)) return false;
+    final experiments = _fetchedExperiments;
+    _fetched = _fetchedExperiments = null;
+    if (fetched == null ||
+        experiments == null ||
+        _lastUser != _userOf(_client)) {
+      return false;
+    }
     final changed = jsonEncode(fetched) != jsonEncode(_active);
     _active = fetched;
+    _experiments = experiments;
     // Saved even when unchanged: the same values may now belong to a
     // signed-in user, and the next launch only reads that user's cache.
     try {
@@ -275,6 +315,7 @@ class RemoteConfig {
           'project': _client.rest.url,
           'user': _lastUser,
           'values': fetched,
+          'experiments': experiments.toList(),
         }),
       );
     } catch (_) {
@@ -385,21 +426,54 @@ class RemoteConfig {
 
   ConfigValues get _values => ConfigValues(_active, _defaults);
 
+  // What the getters read from: reading an experiment's key is the exposure.
+  ConfigValues _read(String key) {
+    _expose(key);
+    return _values;
+  }
+
+  // Queues the value the app is about to use, once per value, and sends what
+  // is queued in one call after the current event. Only a remote value counts:
+  // an app that never got one is not in the experiment.
+  // shortcut: a lost call is not retried, the next new value or launch logs.
+  void _expose(String key) {
+    if (!_experiments.contains(key) || !_active.containsKey(key)) return;
+    final value = _active[key];
+    final seen = jsonEncode(value);
+    if (_exposed[key] == seen) return;
+    _exposed[key] = seen;
+    if (_pending.isEmpty) scheduleMicrotask(_logExposures);
+    _pending[key] = value;
+  }
+
+  Future<void> _logExposures() async {
+    final exposures = Map.of(_pending);
+    _pending.clear();
+    try {
+      await _client.rpc(
+        'remote_config_log_exposures',
+        params: {'p_exposures': exposures, 'p_install_id': _installId},
+      );
+    } catch (_) {
+      // The app never sees it: a read must not fail for want of a log.
+    }
+  }
+
   /// The value of [key] if it is a bool, else the default's, else `false`.
-  bool getBool(String key) => _values.getBool(key);
+  bool getBool(String key) => _read(key).getBool(key);
 
   /// The value of [key] if it is a whole number, else the default's, else `0`.
   /// A fraction such as `2.5` falls back instead of being truncated, and so
   /// does a number beyond ±(2^53 - 1), which web and native read differently.
-  int getInt(String key) => _values.getInt(key);
+  int getInt(String key) => _read(key).getInt(key);
 
   /// The value of [key] if it is a number, else the default's, else `0.0`.
-  double getDouble(String key) => _values.getDouble(key);
+  double getDouble(String key) => _read(key).getDouble(key);
 
   /// The value of [key] if it is a string, else the default's, else `''`.
-  String getString(String key) => _values.getString(key);
+  String getString(String key) => _read(key).getString(key);
 
   /// The value of [key] if it is a JSON object or array (a `Map` or a `List`),
   /// else the default's, else `null`. It is read-only.
-  Object? getJson(String key) => _values.getJson(key);
+  Object? getJson(String key) => _read(key).getJson(key);
 }

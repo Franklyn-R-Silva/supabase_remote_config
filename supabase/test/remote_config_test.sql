@@ -164,6 +164,12 @@ alter table public.remote_config_conditions
   add constraint remote_config_conditions_priority_key unique (priority),
   drop constraint remote_config_conditions_rule_valid;
 insert into public.remote_config_conditions (name, priority, rule) values ('legacy', 1, '{"region": {"in": ["BR"]}}');
+-- Before experiments: no such column, and a parameter in the history without it.
+alter table public.remote_config_parameters drop column experiment;
+insert into public.remote_config_history (version, table_name, operation, old_row, new_row, changed_by) values
+  (0, 'remote_config_parameters', 'UPDATE',
+   '{"key": "old", "value_type": "string", "default_value": "a", "description": ""}',
+   '{"key": "old", "value_type": "string", "default_value": "b", "description": ""}', 'legacy');
 
 \echo '== a rule this version refuses stops the script and installs nothing (the errors below are expected)'
 \set ON_ERROR_STOP off
@@ -185,16 +191,22 @@ delete from public.remote_config_conditions where name = 'legacy';
 
 do $$
 begin
+  assert (select old_row ->> 'experiment' = 'false' and new_row ->> 'experiment' = 'false'
+            from public.remote_config_history where changed_by = 'legacy'),
+         'a parameter recorded before experiments gets experiment false in the history, so rollback can restore it';
+  delete from public.remote_config_history where changed_by = 'legacy';
+
   assert (select count(*) from pg_proc
-           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 9,
-         'nine functions, no duplicates';
+           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 10,
+         'ten functions, no duplicates';
   assert (select bool_and(relrowsecurity) from pg_class
            where oid in ('public.remote_config_parameters'::regclass,
                          'public.remote_config_conditions'::regclass,
                          'public.remote_config_conditional_values'::regclass,
                          'public.remote_config_user_lists'::regclass,
                          'public.remote_config_settings'::regclass,
-                         'public.remote_config_history'::regclass)),
+                         'public.remote_config_history'::regclass,
+                         'public.remote_config_exposures'::regclass)),
          'RLS on every table';
   assert (select count(*) from pg_policies where tablename like 'remote\_config\_%') = 0,
          'no policies';
@@ -207,7 +219,7 @@ begin
   assert (select count(*) from pg_policies where schemaname = 'realtime' and tablename = 'messages') = 1,
          'one policy on realtime.messages, however often the script runs';
   -- Version 2: the legacy condition above went in, then out.
-  assert public.remote_config_fetch() = '{"values": {}, "version": 2, "next_change_at": null}',
+  assert public.remote_config_fetch() = '{"values": {}, "version": 2, "next_change_at": null, "experiments": []}',
          'no parameters yet: an empty values object, and the version of the last change';
   assert (select count(*) from public.remote_config_settings where history_keep = 100) = 1, 'one settings row, keeping 100';
 end
@@ -745,6 +757,43 @@ $$;
 delete from public.remote_config_conditions where name = 'e2e_rollout';
 delete from public.remote_config_parameters where key = 'rolled_out';
 
+\echo '== rollout slices: from and percent split the users, and no one is in two'
+do $$
+declare
+  v_ids record;
+begin
+  perform test.jwt(null);
+  -- install-1 is in bucket 1709 and install-3 in 7325 (see above): from is
+  -- inclusive, percent is not, and from alone is the same as from 0.
+  call test.rules($j$[
+    [{"rollout": {"salt": "welcome", "from": 17.09, "percent": 100}},   {"install_id": "install-1"}, true],
+    [{"rollout": {"salt": "welcome", "from": 17.1, "percent": 100}},    {"install_id": "install-1"}, false],
+    [{"rollout": {"salt": "welcome", "from": 0, "percent": 17.1}},      {"install_id": "install-1"}, true],
+    [{"rollout": {"salt": "welcome", "from": 17.09, "percent": 17.1}},  {"install_id": "install-1"}, true],
+    [{"rollout": {"salt": "welcome", "from": 17.1, "percent": 17.1}},   {"install_id": "install-1"}, false],
+    [{"rollout": {"salt": "welcome", "from": 17.1, "percent": 100}},    {"install_id": "install-3"}, true],
+    [{"rollout": {"salt": "welcome", "from": 73.26, "percent": 100}},   {"install_id": "install-3"}, false],
+    [{"rollout": {"salt": "welcome", "from": 50, "percent": 50}},       {"install_id": "install-3"}, false],
+    [{"rollout": {"salt": "welcome", "from": 0, "percent": 100}},       {}, false],
+    [{"rollout": {"salt": "welcome", "from": 60, "percent": 40}},       {"install_id": "install-3"}, false]
+  ]$j$);
+
+  -- 10,000 installs, two slices of one salt: each id is in exactly one, and
+  -- the two are about half each.
+  select count(*) filter (where a) as a,
+         count(*) filter (where b) as b,
+         count(*) filter (where a and b) as both,
+         count(*) filter (where not a and not b) as neither
+    into v_ids
+    from (select public.remote_config_rule_matches('{"rollout": {"salt": "exp", "percent": 50}}', c) as a,
+                 public.remote_config_rule_matches('{"rollout": {"salt": "exp", "from": 50, "percent": 100}}', c) as b
+            from (select jsonb_build_object('install_id', 'id-' || i) as c from generate_series(1, 10000) i) x) m;
+  assert v_ids.both = 0 and v_ids.neither = 0, 'every id is in exactly one slice';
+  assert v_ids.a between 4700 and 5300, format('%s of 10000 in the first half', v_ids.a);
+  assert v_ids.a + v_ids.b = 10000, 'the halves add up';
+end
+$$;
+
 -- =============================================================================
 -- The check on conditions.rule
 -- =============================================================================
@@ -768,7 +817,9 @@ begin
     {"time": {"after": "2026-12-24T00:00:00Z"}}, {"time": {"before": "2027-01-02T00:00:00+02:00"}},
     {"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}},
     {"rollout": {"salt": "new_ui", "percent": 10}}, {"rollout": {"salt": "x", "percent": 0}},
-    {"rollout": {"salt": "x", "percent": 100}}, {"rollout": {"salt": "x", "percent": 12.5}}
+    {"rollout": {"salt": "x", "percent": 100}}, {"rollout": {"salt": "x", "percent": 12.5}},
+    {"rollout": {"salt": "x", "from": 0, "percent": 50}}, {"rollout": {"salt": "x", "from": 50, "percent": 100}},
+    {"rollout": {"salt": "x", "from": 12.5, "percent": 12.5}}, {"rollout": {"salt": "x", "from": 0, "percent": 0}}
   ]$j$) loop
     insert into public.remote_config_conditions (name, priority, rule) values ('valid', 999, r);
     assert public.remote_config_rule_valid(r), format('%s is valid', r);
@@ -813,7 +864,15 @@ begin
     {"rollout": {"salt": "x", "percent": [10]}}, {"rollout": {"salt": "x", "percent": -1}},
     {"rollout": {"salt": "x", "percent": 100.01}}, {"rollout": {"salt": "x", "percent": 101}},
     {"rollout": {"salt": "x", "percent": 10, "x": 1}}, {"rollout": {"salt": "x", "pct": 10}},
-    {"rollout": {"salt": "x", "percent": 10}, "platform": {"in": ["ios"]}}
+    {"rollout": {"salt": "x", "percent": 10}, "platform": {"in": ["ios"]}},
+    {"rollout": {"salt": "x", "from": 60, "percent": 40}}, {"rollout": {"salt": "x", "from": 10.01, "percent": 10}},
+    {"rollout": {"salt": "x", "from": -1, "percent": 10}}, {"rollout": {"salt": "x", "from": 101, "percent": 100}},
+    {"rollout": {"salt": "x", "from": "10", "percent": 50}}, {"rollout": {"salt": "x", "from": null, "percent": 50}},
+    {"rollout": {"salt": "x", "from": true, "percent": 50}}, {"rollout": {"salt": "x", "from": [10], "percent": 50}},
+    {"rollout": {"salt": "x", "from": {"a": 1}, "percent": 50}}, {"rollout": {"salt": "x", "from": 10}},
+    {"rollout": {"salt": "x", "from": 10, "percent": "50"}}, {"rollout": {"salt": "x", "from": 10, "percent": null}},
+    {"rollout": {"salt": "x", "from": 10, "percent": 50, "x": 1}}, {"rollout": {"salt": "x", "from": 10, "to": 50}},
+    {"rollout": {"salt": "", "from": 10, "percent": 50}}, {"rollout": {"from": 10, "percent": 50}}
   ]$j$) loop
     perform test.expect_error(format($q$insert into public.remote_config_conditions (name, priority, rule)
                                          values ('invalid', 999, %L)$q$, r), '23514');
@@ -974,6 +1033,148 @@ end
 $$;
 
 -- =============================================================================
+-- Experiments
+-- =============================================================================
+
+\echo '== fetch lists the keys of the experiments, sorted'
+do $$
+begin
+  assert public.remote_config_fetch() -> 'experiments' = '[]', 'no experiments yet';
+  assert not (select bool_or(experiment) from public.remote_config_parameters), 'a parameter is not an experiment by default';
+
+  insert into public.remote_config_parameters (key, value_type, default_value, experiment) values
+    ('exp_b', 'string', '"none"', true), ('exp_a', 'boolean', 'false', true), ('Exp_c', 'number', '0', true);
+  assert public.remote_config_fetch() -> 'experiments' = '["Exp_c", "exp_a", "exp_b"]',
+         'sorted by bytes, whatever the collation of the database';
+  assert public.remote_config_fetch('{"platform": "ios"}') -> 'experiments' = public.remote_config_fetch() -> 'experiments',
+         'the context does not change the list';
+
+  update public.remote_config_parameters set experiment = false where key = 'exp_a';
+  assert public.remote_config_fetch() -> 'experiments' = '["Exp_c", "exp_b"]', 'a parameter that stops being one is gone';
+end
+$$;
+
+\echo '== two slices of one salt are the variants of an experiment'
+do $$
+declare
+  v_seen record;
+begin
+  insert into public.remote_config_conditions (name, priority, rule) values
+    ('exp_control',   91, '{"rollout": {"salt": "exp_b", "percent": 50}}'),
+    ('exp_treatment', 92, '{"rollout": {"salt": "exp_b", "from": 50, "percent": 100}}');
+  insert into public.remote_config_conditional_values (parameter_key, condition_name, value_type, value) values
+    ('exp_b', 'exp_control', 'string', '"control"'), ('exp_b', 'exp_treatment', 'string', '"treatment"');
+
+  select count(*) filter (where v = 'control') as control, count(*) filter (where v = 'treatment') as treatment
+    into v_seen
+    from (select public.remote_config_fetch(jsonb_build_object('install_id', 'id-' || i)) -> 'values' ->> 'exp_b' as v
+            from generate_series(1, 1000) i) x;
+  assert v_seen.control + v_seen.treatment = 1000, 'every install is in a variant';
+  assert v_seen.control between 450 and 550, format('%s of 1000 in control', v_seen.control);
+  assert public.remote_config_fetch('{}') -> 'values' ->> 'exp_b' = 'none', 'no id: the default';
+end
+$$;
+
+\echo '== log_exposures keeps experiment keys only, once per unit, value and day'
+do $$
+declare
+  v_user    text := 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  v_version bigint;
+  v_count   bigint;
+begin
+  perform test.act_as('anon');
+  -- An experiment, a parameter that stopped being one, one that never was, and one that does not exist.
+  perform public.remote_config_log_exposures(
+    '{"exp_b": "control", "exp_a": true, "welcome_text": "Hello", "nope": 1}', 'install-1');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures) = 1, 'only the experiment is logged';
+  assert (select parameter_key = 'exp_b' and value = '"control"' and unit = 'install-1'
+                 and seen_on = (now() at time zone 'UTC')::date and seen_at = now()
+            from public.remote_config_exposures),
+         'the key, the value, the install id, the UTC day and the time';
+
+  -- The same unit and value on the same day is one row; another value, another unit are two more.
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_b": "control"}', 'install-1');
+  perform public.remote_config_log_exposures('{"exp_b": "treatment"}', 'install-1');
+  perform public.remote_config_log_exposures('{"exp_b": "control"}', 'install-2');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures) = 3, 'once per unit, value and day';
+
+  -- Several keys in one call, of different types.
+  update public.remote_config_parameters set experiment = true where key = 'exp_a';
+  v_version := (select version from public.remote_config_settings);
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_a": true, "Exp_c": 5}', 'install-3');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures) = 5, 'a batch of two';
+
+  -- The next day, the same unit and value count again.
+  update public.remote_config_exposures set seen_on = seen_on - 1;
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_b": "control"}', 'install-1');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures) = 6, 'a new day, a new row';
+  assert (select jsonb_agg(jsonb_build_array(value, units, exposures) order by value)
+            from public.remote_config_experiment_results where parameter_key = 'exp_b')
+           = '[["control", 2, 3], ["treatment", 1, 1]]',
+         'the results: units and rows per value';
+
+  -- Signed in: the user, not the install id, with or without one.
+  perform test.jwt(jsonb_build_object('sub', v_user));
+  perform test.act_as('authenticated');
+  perform public.remote_config_log_exposures('{"exp_b": "control"}', 'install-9');
+  perform public.remote_config_log_exposures('{"exp_b": "treatment"}');
+  perform test.act_as('postgres');
+  perform test.jwt(null);
+  assert (select count(*) from public.remote_config_exposures where unit = v_user) = 2, 'the user, on each value';
+  assert not exists (select from public.remote_config_exposures where unit = 'install-9'), 'the install id is not used';
+
+  -- No user and no install id: no one to count.
+  select count(*) into v_count from public.remote_config_exposures;
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"exp_b": "treatment"}');
+  perform public.remote_config_log_exposures('{"exp_b": "treatment"}', '');
+  perform public.remote_config_log_exposures('{"exp_b": "treatment"}', null);
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures) = v_count, 'nothing without a unit';
+
+  -- At most 50 keys per call, and an object.
+  perform public.remote_config_log_exposures((select jsonb_object_agg('k' || i, i) from generate_series(1, 50) i), 'install-1');
+  perform test.expect_error($q$select public.remote_config_log_exposures(
+    (select jsonb_object_agg('k' || i, i) from generate_series(1, 51) i), 'install-1')$q$, '54000');
+  perform test.expect_error($q$select public.remote_config_log_exposures('[1]', 'install-1')$q$, '22023');
+  perform test.expect_error($q$select public.remote_config_log_exposures('"exp_b"', 'install-1')$q$, '22023');
+  perform test.expect_error($q$select public.remote_config_log_exposures('null', 'install-1')$q$, '22023');
+  perform test.expect_error($q$select public.remote_config_log_exposures(null, 'install-1')$q$, '22023');
+  assert (select count(*) from public.remote_config_exposures) = v_count, 'nothing from the refused calls';
+
+  -- Not config: no version, no history.
+  assert (select version from public.remote_config_settings) = v_version, 'exposures do not move the version';
+  assert not exists (select from public.remote_config_history where table_name = 'remote_config_exposures'),
+         'and are not in the history';
+end
+$$;
+
+\echo '== deleting an experiment keeps its results, and stops new ones'
+do $$
+declare
+  v_count bigint := (select count(*) from public.remote_config_exposures where parameter_key = 'Exp_c');
+begin
+  assert v_count = 1, 'one exposure of Exp_c';
+  delete from public.remote_config_parameters where key = 'Exp_c';
+  perform public.remote_config_log_exposures('{"Exp_c": 6}', 'install-4');
+  assert (select count(*) from public.remote_config_exposures where parameter_key = 'Exp_c') = v_count,
+         'the result stays and nothing is added';
+
+  delete from public.remote_config_conditions where name in ('exp_control', 'exp_treatment');
+  delete from public.remote_config_parameters where key in ('exp_a', 'exp_b');
+  delete from public.remote_config_exposures;
+  assert public.remote_config_fetch() -> 'experiments' = '[]', 'no experiments left';
+end
+$$;
+
+-- =============================================================================
 -- History
 -- =============================================================================
 
@@ -1058,8 +1259,9 @@ do $$
 declare
   v_fetch jsonb := public.remote_config_fetch('{"platform": "android"}');
 begin
-  assert (select array_agg(k order by k) from jsonb_object_keys(v_fetch) k) = array['next_change_at', 'values', 'version'],
-         'values, version and next_change_at';
+  assert (select array_agg(k order by k) from jsonb_object_keys(v_fetch) k)
+           = array['experiments', 'next_change_at', 'values', 'version'],
+         'values, version, next_change_at and experiments';
   assert v_fetch -> 'version' = to_jsonb((select version from public.remote_config_settings)), 'the current version';
 end
 $$;
@@ -1168,7 +1370,8 @@ begin
   assert (select count(*) from public.remote_config_parameters) + (select count(*) from public.remote_config_conditions)
          + (select count(*) from public.remote_config_conditional_values)
          + (select count(*) from public.remote_config_user_lists) = 0, 'every table is empty';
-  assert public.remote_config_fetch() = jsonb_build_object('values', '{}'::jsonb, 'version', v_now + 1, 'next_change_at', null),
+  assert public.remote_config_fetch()
+           = jsonb_build_object('values', '{}'::jsonb, 'version', v_now + 1, 'next_change_at', null, 'experiments', '[]'::jsonb),
          'fetch has no values';
 
   perform test.act_as('service_role');
@@ -1348,6 +1551,14 @@ begin
     perform test.expect_error($q$select public.remote_config_rule_valid('{}')$q$, '42501');
     perform test.expect_error($q$select public.remote_config_parse_version('1')$q$, '42501');
     perform test.expect_error($q$select public.remote_config_parse_time('2000-01-01T00:00:00Z')$q$, '42501');
+    -- Exposures: written through the function, never read or touched.
+    perform test.expect_error($q$select * from public.remote_config_exposures$q$, '42501');
+    perform test.expect_error($q$select * from public.remote_config_experiment_results$q$, '42501');
+    perform test.expect_error($q$insert into public.remote_config_exposures (parameter_key, value, unit)
+                                 values ('exp_b', '"x"', 'me')$q$, '42501');
+    perform test.expect_error($q$delete from public.remote_config_exposures$q$, '42501');
+    perform test.expect_error($q$select nextval('public.remote_config_exposures_id_seq')$q$, '42501');
+    perform public.remote_config_log_exposures('{}', 'install-1');
     assert public.remote_config_fetch('{"platform": "android"}') -> 'values' ->> 'welcome_text' = 'Hello, Android',
            format('%s fetches the resolved values', v_role);
     assert public.remote_config_fetch() ->> 'version' is not null, format('%s fetches the version', v_role);
@@ -1384,6 +1595,13 @@ begin
   assert (select bool_and(changed_by = 'service_role') from (select * from public.remote_config_history order by id desc limit 9) h),
          'its nine changes are in the history, by service_role';
   perform from public.remote_config_history, public.remote_config_settings;
+  -- Exposures: read the results and delete old rows, but not write them.
+  perform from public.remote_config_exposures, public.remote_config_experiment_results;
+  delete from public.remote_config_exposures;
+  perform public.remote_config_log_exposures('{}', 'install-1');
+  perform test.expect_error($q$insert into public.remote_config_exposures (parameter_key, value, unit)
+                               values ('exp_b', '"x"', 'me')$q$, '42501');
+  perform test.expect_error($q$update public.remote_config_exposures set unit = 'me'$q$, '42501');
   perform test.expect_error($q$insert into public.remote_config_history (version, table_name, operation, changed_by)
                                values (1, 'x', 'INSERT', 'me')$q$, '42501');
   perform test.expect_error($q$update public.remote_config_history set changed_by = 'me'$q$, '42501');
@@ -1439,6 +1657,8 @@ begin
 
   assert test.messages_sent_by($q$insert into public.remote_config_user_lists values ('beta', gen_random_uuid())$q$) = 1, 'user lists: insert';
 
+  assert test.messages_sent_by($q$insert into public.remote_config_exposures (parameter_key, value, unit)
+                                  values ('exp_b', '"x"', 'me')$q$) = 0, 'an exposure sends nothing';
   assert test.messages_sent_by($q$select public.remote_config_fetch()$q$) = 0, 'a fetch sends nothing';
   assert test.messages_sent_by($q$select * from public.remote_config_parameters$q$) = 0, 'a read sends nothing';
 end

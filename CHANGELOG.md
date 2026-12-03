@@ -7,4 +7,5 @@
 - An example app in `example/` that fetches, activates and shows a value (#16).
 - Percentage rollouts: the rule `{"rollout": {"salt": "...", "percent": 10}}` buckets users with a stable md5 hash of the signed-in user, or of an install id the client makes once and sends, so raising the percent keeps the users who were in (#4).
 - `FakeRemoteConfig` in `package:supabase_remote_config/testing.dart`: an in-memory `RemoteConfig` for tests of apps that read flags, with `setValues` to change them and emit `onConfigUpdated` (#11).
+- A/B experiments: `{"rollout": {"salt": "...", "from": 50, "percent": 100}}` slices the rollout hash into variants, a parameter marked `experiment` is listed in `remote_config_fetch`'s `experiments`, and the client logs the value an app reads, batched and once per value, through `remote_config_log_exposures` into `remote_config_exposures`, counted by the view `remote_config_experiment_results` (#5).
 - `remote_config_fetch` also returns `next_change_at`, the nearest time-window start or end still to come, and clients that listen to `onConfigUpdated` fetch again then, up to a minute late so that devices do not all fetch at once (#10).

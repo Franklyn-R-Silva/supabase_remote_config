@@ -6,7 +6,7 @@
 -- the new tables before they are locked down.
 --
 -- Parameters, conditions, conditional values and user lists live in the four
--- tables below, edited in Supabase Studio. anon and authenticated cannot read
+-- config tables below, edited in Supabase Studio. anon and authenticated cannot read
 -- or write them: the app calls remote_config_fetch(context), which evaluates
 -- the conditions here and returns only the resolved values, so targeting rules
 -- never reach the device. service_role (server code with the secret key) can
@@ -21,7 +21,7 @@
 --   values ('welcome_text', 'ios', 'string', '"Hello, iPhone"');
 --
 --   select remote_config_fetch('{"platform": "ios"}');
---   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3, "next_change_at": null}
+--   -- {"values": {"welcome_text": "Hello, iPhone"}, "version": 3, "next_change_at": null, "experiments": []}
 --
 -- Value types: 'string', 'number', 'boolean' (the jsonb of that type) and
 -- 'json' (an object or an array).
@@ -76,6 +76,9 @@
 --                                          matches when the bucket is below percent * 100.
 --                                          percent is a number from 0 to 100, the salt a
 --                                          non-empty string
+--   {"rollout": {"salt": "new_ui", "from": 50, "percent": 100}}
+--                                          a slice: from * 100 <= bucket < percent * 100.
+--                                          from is optional (0), a number from 0 to percent
 --
 -- Versions have one to four numbers separated by dots and compare number by
 -- number: 2.10.0 is above 2.9.0, and a missing number is 0 (2.3 is 2.3.0).
@@ -89,6 +92,19 @@
 -- already in. Another salt picks other users. The id is the signed-in user's
 -- (auth.uid()), else the context's "install_id" string; with neither the rule
 -- is false, even at 100.
+--
+-- Experiments: slices of one salt that do not overlap put no one in two
+-- groups. An experiment is a parameter with experiment set to true, and one
+-- condition per variant, each with its value:
+--   {"rollout": {"salt": "checkout", "percent": 50}}               control
+--   {"rollout": {"salt": "checkout", "from": 50, "percent": 100}}  treatment
+-- fetch returns the keys of these parameters as "experiments". An app that
+-- reads one calls remote_config_log_exposures({"<key>": <value>}, install_id),
+-- which records that this user (else this install) saw the value, once a day,
+-- and remote_config_experiment_results counts them (service_role only). The
+-- client sends the value and the install id, so exposures can be forged: they
+-- count who saw what for a decision, they prove nothing. Old rows go with:
+--   delete from remote_config_exposures where seen_on < current_date - 90;
 --
 -- Who says what: platform, app_version and locale come from the context, which
 -- is whatever the client sends, so a user can fake them. user, user_list and
@@ -180,6 +196,9 @@ create table if not exists public.remote_config_user_lists (
   primary key (list, user_id)
 );
 
+-- Added after the table, so that installs from before experiments get it too.
+alter table public.remote_config_parameters add column if not exists experiment boolean not null default false;
+
 -- No policies on purpose: only remote_config_fetch reads these tables.
 alter table public.remote_config_parameters enable row level security;
 alter table public.remote_config_conditions enable row level security;
@@ -194,6 +213,69 @@ grant select, insert, update, delete
   on table public.remote_config_parameters, public.remote_config_conditions,
            public.remote_config_conditional_values, public.remote_config_user_lists
   to service_role;
+
+-- =============================================================================
+-- Exposures
+-- =============================================================================
+
+-- Who saw which value of an experiment, once a day. No foreign key: deleting
+-- a parameter keeps its results. Not a config table: no history and no live
+-- updates, since apps write to it.
+create table if not exists public.remote_config_exposures (
+  id            bigint generated always as identity primary key,
+  parameter_key text not null,
+  value         jsonb not null,
+  -- The signed-in user, else the install id.
+  unit          text not null,
+  seen_on       date not null default (now() at time zone 'UTC')::date,
+  seen_at       timestamptz not null default now(),
+  unique (parameter_key, value, unit, seen_on)
+);
+
+alter table public.remote_config_exposures enable row level security;
+-- Apps write through remote_config_log_exposures. service_role reads the
+-- results and deletes old rows, and does no more.
+revoke all on table public.remote_config_exposures from public, anon, authenticated, service_role;
+revoke all on sequence public.remote_config_exposures_id_seq from public, anon, authenticated, service_role;
+grant select, delete on table public.remote_config_exposures to service_role;
+
+-- Units and rows (a unit counts once a day) for each value of each
+-- experiment. The caller's privileges apply, so it follows the table's.
+create or replace view public.remote_config_experiment_results with (security_invoker = true) as
+  select parameter_key, value, count(distinct unit) as units, count(*) as exposures
+    from public.remote_config_exposures
+   group by parameter_key, value;
+revoke all on table public.remote_config_experiment_results from public, anon, authenticated;
+grant select on table public.remote_config_experiment_results to service_role;
+
+-- Records that this user saw these values: p_exposures is {"<key>": <value>,
+-- ...}. Only keys of experiment parameters are kept, and the value is the
+-- client's word, stored as data and never checked against the parameter. The
+-- unit is the signed-in user, else p_install_id; with neither, nothing is
+-- logged. A unit counts once per value and day. More than 50 keys is refused.
+create or replace function public.remote_config_log_exposures(p_exposures jsonb, p_install_id text default null)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_unit text := coalesce(auth.uid()::text, nullif(p_install_id, ''));
+begin
+  if jsonb_typeof(p_exposures) is distinct from 'object' then
+    raise exception 'exposures must be a JSON object' using errcode = '22023';
+  elsif (select count(*) from jsonb_object_keys(p_exposures)) > 50 then
+    raise exception 'at most 50 exposures per call' using errcode = '54000';
+  end if;
+
+  insert into public.remote_config_exposures (parameter_key, value, unit)
+  select e.key, e.value, v_unit
+    from jsonb_each(p_exposures) e
+    join public.remote_config_parameters p on p.key = e.key and p.experiment
+   where v_unit is not null
+  on conflict do nothing;
+end;
+$$;
 
 -- =============================================================================
 -- History tables
@@ -221,6 +303,12 @@ create table if not exists public.remote_config_history (
   changed_at timestamptz not null default now()
 );
 create index if not exists remote_config_history_version_idx on public.remote_config_history (version);
+-- Parameters recorded before experiment existed: rollback restores them with
+-- experiment false, as it cannot restore a null.
+update public.remote_config_history set old_row = old_row || '{"experiment": false}'
+ where table_name = 'remote_config_parameters' and old_row is not null and not old_row ? 'experiment';
+update public.remote_config_history set new_row = new_row || '{"experiment": false}'
+ where table_name = 'remote_config_parameters' and new_row is not null and not new_row ? 'experiment';
 
 alter table public.remote_config_settings enable row level security;
 alter table public.remote_config_history enable row level security;
@@ -319,12 +407,16 @@ begin
                            or jsonb_typeof(value) <> 'string'
                            or public.remote_config_parse_time(value #>> '{}') is null);
   elsif v_op = 'rollout' then
-    -- {"salt": "<text>", "percent": <0 to 100>}, both. A case, not an and:
-    -- the cast must not run on a percent that is not a number.
-    return (select count(*) from jsonb_object_keys(v_arg)) = 2
+    -- {"salt": "<text>", "percent": <0 to 100>}, both, and "from": <0 to
+    -- percent> if you like. A case, not an and: the cast must not run on a
+    -- number that is not one.
+    return (select count(*) from jsonb_object_keys(v_arg)) = 2 + (v_arg ? 'from')::integer
        and coalesce(jsonb_typeof(v_arg -> 'salt') = 'string' and v_arg ->> 'salt' <> '', false)
        and case when jsonb_typeof(v_arg -> 'percent') = 'number'
-                then (v_arg ->> 'percent')::numeric between 0 and 100 else false end;
+                then (v_arg ->> 'percent')::numeric between 0 and 100 else false end
+       and case when not v_arg ? 'from' then true
+                when jsonb_typeof(v_arg -> 'from') = 'number' and jsonb_typeof(v_arg -> 'percent') = 'number'
+                then (v_arg ->> 'from')::numeric between 0 and (v_arg ->> 'percent')::numeric else false end;
   end if;
 
   -- {"in": ["<string>", ...]}; ids are uuids.
@@ -362,6 +454,7 @@ declare
   v_ver  integer[];
   v_want integer[];
   v_cmp  text;
+  v_bucket bigint;
 begin
   -- Before any recursion: a deep enough rule would exceed the stack depth.
   if p_depth > 32
@@ -415,9 +508,10 @@ begin
       -- The signed-in user, never the context's word for it; an empty
       -- install_id is no id. null || ... is null, so no id is false.
       v_text := coalesce(auth.uid()::text, nullif(v_text, ''));
+      v_bucket := ('x' || left(md5((v_arg ->> 'salt') || ':' || v_text), 8))::bit(32)::bigint % 10000;
       return coalesce(
-        ('x' || left(md5((v_arg ->> 'salt') || ':' || v_text), 8))::bit(32)::bigint % 10000
-          < (v_arg ->> 'percent')::numeric * 100,
+        v_bucket >= coalesce((v_arg ->> 'from')::numeric, 0) * 100
+          and v_bucket < (v_arg ->> 'percent')::numeric * 100,
         false);
     when 'app_version' then
       v_ver := public.remote_config_parse_version(v_text);
@@ -463,12 +557,13 @@ alter table public.remote_config_conditions
 -- Fetch
 -- =============================================================================
 
--- {"values": {key: value, ...}, "version": n, "next_change_at": t} for every
--- parameter: the value of the highest-priority matching condition that has
--- one, else the default ({} without parameters), the config version they
--- belong to, and the nearest "time" bound still to come (see the header).
--- The map is wrapped so fields added next to "values" never collide with a
--- parameter key.
+-- {"values": {key: value, ...}, "version": n, "next_change_at": t,
+-- "experiments": [key, ...]} for every parameter: the value of the
+-- highest-priority matching condition that has one, else the default ({}
+-- without parameters), the config version they belong to, the nearest "time"
+-- bound still to come (see the header), and the sorted keys of the parameters
+-- that are experiments. The map is wrapped so fields added next to "values"
+-- never collide with a parameter key.
 create or replace function public.remote_config_fetch(p_context jsonb default '{}')
 returns jsonb
 language sql
@@ -498,7 +593,8 @@ as $$
                                 from (select public.remote_config_parse_time(b #>> '{}') as t
                                         from public.remote_config_conditions c,
                                              jsonb_path_query(c.rule, '$.**."time".*') b) bounds
-                               where t > now()))
+                               where t > now()),
+           'experiments', coalesce(jsonb_agg(p.key order by p.key collate "C") filter (where p.experiment), '[]'))
     from public.remote_config_parameters p;
 $$;
 
@@ -690,6 +786,7 @@ revoke all on function
   public.remote_config_rule_valid(jsonb, integer),
   public.remote_config_rule_matches(jsonb, jsonb, integer),
   public.remote_config_fetch(jsonb),
+  public.remote_config_log_exposures(jsonb, text),
   public.remote_config_record_history(),
   public.remote_config_prune_history(),
   public.remote_config_rollback(bigint)
@@ -703,7 +800,8 @@ grant execute on function
   public.remote_config_parse_time(text),
   public.remote_config_rule_valid(jsonb, integer)
   to service_role;
-grant execute on function public.remote_config_fetch(jsonb) to anon, authenticated, service_role;
+grant execute on function public.remote_config_fetch(jsonb), public.remote_config_log_exposures(jsonb, text)
+  to anon, authenticated, service_role;
 -- Only server code may undo or prune.
 grant execute on function public.remote_config_prune_history(), public.remote_config_rollback(bigint) to service_role;
 
