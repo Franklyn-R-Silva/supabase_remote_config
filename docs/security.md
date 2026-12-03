@@ -42,7 +42,7 @@ ships inside the app, can call the function with any context. So:
 
 What the server can trust is the signed-in user in the JWT and its own clock.
 The rules `user`, `user_list` and `signed_in` read the user from the JWT
-(`auth.uid()`), never from the context, so a client cannot sign itself in by
+(its `sub` claim), never from the context, so a client cannot sign itself in by
 sending an id. The rule `time` reads the database clock. A `rollout` reads the
 JWT for a signed-in user, and the context's `install_id` for everyone else, so
 a signed-out client can choose its own bucket. Even so, treat a condition as

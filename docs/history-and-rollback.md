@@ -16,7 +16,7 @@ changes:
 | `version` | The config version the change belongs to. |
 | `table_name`, `operation` | The table, and `INSERT`, `UPDATE` or `DELETE`. |
 | `old_row`, `new_row` | The whole row before and after, as jsonb. `null` for the side that does not exist. |
-| `changed_by` | The signed-in user's id (`auth.uid()`) if there is one, else the database role, such as `postgres` or `service_role`. |
+| `changed_by` | The signed-in user's id (the `sub` of the JWT, whatever its shape) if there is one, else the database role, such as `postgres` or `service_role`. |
 | `changed_at` | When. |
 
 **The version** is a counter in `remote_config_settings`. It goes up by one for
@@ -31,6 +31,12 @@ select remote_config_fetch('{"platform": "ios"}');
 
 An update that changes nothing is not a version, and a change the database
 refuses leaves no version and no history.
+
+**Writers take turns.** A statement that changes a config table first locks the
+version row, before it locks any row, so two transactions that change the
+config never deadlock on it, and versions follow commit order. The lock is held
+until the transaction commits, so keep a transaction that changes the config
+short.
 
 To see what changed lately, as `service_role` or in the SQL editor:
 
@@ -56,6 +62,11 @@ transaction, and returns the new version. Then:
 - **A version outside the history** raises an error (SQLSTATE `22023`) that
   names the range you can use. Version 0 is the config as it was when the
   history was installed: empty on a new project.
+- **A column added later** to a recorded table is not restored. A rollback to a
+  version from before the column came brings back the other columns only: a
+  row it inserts gets the column's default, and a row it updates in place
+  keeps its value (tables that other tables reference are updated in place,
+  the others are deleted and inserted again).
 - **Apps hear about it.** The rollback changes tables like any edit, so on
   Supabase, apps that listen for [live updates](client-api.md#live-updates)
   fetch again.
@@ -92,9 +103,15 @@ cannot edit the version or the history by hand.
   that already had config. Version 0 is what they were then.
 - **A table you add yourself,** unless you record it. Once it exists and has a
   primary key (create it after the tables it references, and name no schema
-  but `public`):
+  but `public`), add both triggers: the first makes writers take turns, the
+  second records.
 
   ```sql
+  create trigger remote_config_lock before insert or update or delete
+    on public.my_table for each statement execute function public.remote_config_record_history();
   create trigger remote_config_history after insert or update or delete
     on public.my_table for each row execute function public.remote_config_record_history();
   ```
+
+  A table that has only the second trigger is recorded and rolled back all the
+  same, but is not covered by the lock above: add the first one.
