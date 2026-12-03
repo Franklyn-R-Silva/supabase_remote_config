@@ -446,6 +446,10 @@ void main() {
     ),
     ('response that is not an object', () => json([1, 2])),
     ('response without a values object', () => json({'s': 'flat'})),
+    (
+      'next_change_at without a values object',
+      () => json({'next_change_at': '2999-01-01T00:00:00Z'}),
+    ),
   ]) {
     test('a failed fetch ($name) keeps the active values and throws', () async {
       respond = () => values({'s': 'remote'});
@@ -710,6 +714,135 @@ void main() {
         });
       },
     );
+
+    group('next_change_at', () {
+      // A fetch response that says a time window starts or ends in [after].
+      http.Response changeIn(Duration after) => json({
+        'values': {'s': 'old'},
+        'next_change_at': DateTime.now().toUtc().add(after).toIso8601String(),
+      });
+      const minute = Duration(minutes: 1);
+
+      Future<RemoteConfig> listened() =>
+          primed({'s': 'old'}, {'s': 'old'}, interval: Duration.zero);
+
+      test('refetches at the instant, up to a minute late, and emits what '
+          'changed', () async {
+        final config = await listened();
+        final updates = <Set<String>>[];
+
+        fakeAsync((async) {
+          final sub = config.onConfigUpdated.listen(updates.add);
+          respond = () => changeIn(minute * 10);
+          config.fetch();
+          async.flushMicrotasks();
+          expect(requests, hasLength(1));
+
+          respond = () => values({'s': 'new'});
+          async.elapse(minute * 10 - second);
+          expect(requests, hasLength(1), reason: 'not before the instant');
+          async.elapse(second + minute);
+          expect(requests, hasLength(2), reason: 'and within a minute of it');
+          expect(updates, [
+            {'s'},
+          ]);
+          sub.cancel();
+        });
+      });
+
+      test('a newer fetch replaces the pending one', () async {
+        final config = await listened();
+
+        fakeAsync((async) {
+          final sub = config.onConfigUpdated.listen((_) {});
+          respond = () => changeIn(minute * 10);
+          config.fetch();
+          async.flushMicrotasks();
+          respond = () => changeIn(minute * 60);
+          config.fetch();
+          async.flushMicrotasks();
+          expect(requests, hasLength(2));
+
+          respond = () => values({'s': 'new'});
+          async.elapse(minute * 11 + minute);
+          expect(requests, hasLength(2), reason: 'the first instant is gone');
+          async.elapse(minute * 50);
+          expect(requests, hasLength(3), reason: 'the second one is not');
+          sub.cancel();
+        });
+      });
+
+      test('schedules nothing unless it is a future instant', () async {
+        final config = await listened();
+        final past = DateTime.now()
+            .toUtc()
+            .subtract(const Duration(hours: 1))
+            .toIso8601String();
+        final bodies = <Map<String, Object?>>[
+          {'values': {}},
+          {'values': {}, 'next_change_at': null},
+          {'values': {}, 'next_change_at': 'soon'},
+          {'values': {}, 'next_change_at': 42},
+          {'values': {}, 'next_change_at': past},
+        ];
+
+        fakeAsync((async) {
+          final sub = config.onConfigUpdated.listen((_) {});
+          for (final body in bodies) {
+            respond = () => json(body);
+            config.fetch();
+            async.flushMicrotasks();
+          }
+          async.elapse(const Duration(days: 2));
+          expect(requests, hasLength(bodies.length));
+          sub.cancel();
+        });
+      });
+
+      test('only a client that listens refetches on its own', () async {
+        final config = await listened();
+
+        fakeAsync((async) {
+          respond = () => changeIn(minute * 10);
+          config.fetch();
+          async.flushMicrotasks();
+          async.elapse(const Duration(hours: 1));
+          expect(requests, hasLength(1), reason: 'nobody listens');
+
+          // The change found while nobody listened still counts.
+          final sub = config.onConfigUpdated.listen((_) {});
+          async.elapse(minute * 11);
+          expect(requests, hasLength(2));
+
+          respond = () => changeIn(minute * 10);
+          config.fetch();
+          async.flushMicrotasks();
+          sub.cancel();
+          async.elapse(const Duration(hours: 1));
+          expect(requests, hasLength(3), reason: 'cancelling drops the wait');
+        });
+      });
+
+      test(
+        'waits at most a day, then the next fetch schedules the rest',
+        () async {
+          final config = await listened();
+
+          fakeAsync((async) {
+            final sub = config.onConfigUpdated.listen((_) {});
+            respond = () => changeIn(const Duration(days: 3));
+            config.fetch();
+            async.flushMicrotasks();
+
+            async.elapse(const Duration(hours: 23));
+            expect(requests, hasLength(1), reason: 'not at once, not early');
+            async.elapse(const Duration(hours: 1, seconds: 1));
+            expect(requests, hasLength(2), reason: 'a day after the fetch');
+            sub.cancel();
+          });
+        },
+      );
+    });
   });
 }
 

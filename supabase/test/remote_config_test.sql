@@ -207,7 +207,7 @@ begin
   assert (select count(*) from pg_policies where schemaname = 'realtime' and tablename = 'messages') = 1,
          'one policy on realtime.messages, however often the script runs';
   -- Version 2: the legacy condition above went in, then out.
-  assert public.remote_config_fetch() = '{"values": {}, "version": 2}',
+  assert public.remote_config_fetch() = '{"values": {}, "version": 2, "next_change_at": null}',
          'no parameters yet: an empty values object, and the version of the last change';
   assert (select count(*) from public.remote_config_settings where history_keep = 100) = 1, 'one settings row, keeping 100';
 end
@@ -880,6 +880,61 @@ begin
 end
 $$;
 
+\echo '== next_change_at: the nearest time bound after now, or null'
+do $$
+declare
+  v_now    timestamptz := now();
+  v_values jsonb := public.remote_config_fetch() -> 'values';
+  v_soon   timestamptz := v_now + interval '2 hours';
+begin
+  -- No time rule: the key is there, and null.
+  assert public.remote_config_fetch() -> 'next_change_at' = 'null'::jsonb, 'no time rule';
+
+  -- An offset is read as the instant it is, and the answer is UTC with a Z
+  -- whatever the session's time zone.
+  perform set_config('timezone', 'Asia/Tokyo', true);
+  insert into public.remote_config_conditions (name, priority, rule) values
+    ('nc_far', 70, '{"time": {"after": "2999-01-01T02:00:00+02:00"}}');
+  assert public.remote_config_fetch() ->> 'next_change_at' = '2999-01-01T00:00:00.000000Z', 'the instant, in UTC';
+
+  -- Under any depth of all and any, in either bound: the nearest of them all
+  -- wins, not the first condition or the first bound.
+  insert into public.remote_config_conditions (name, priority, rule) values
+    ('nc_window', 71, jsonb_build_object('time', jsonb_build_object(
+       'after', v_now + interval '1 day', 'before', v_now + interval '5 days'))),
+    ('nc_nested', 72, jsonb_build_object('all', jsonb_build_array(
+       '{"platform": {"in": ["android"]}}'::jsonb,
+       jsonb_build_object('any', jsonb_build_array(
+         '{"signed_in": true}'::jsonb,
+         jsonb_build_object('all', jsonb_build_array(
+           jsonb_build_object('time', jsonb_build_object('before', v_soon)))))))));
+  assert (public.remote_config_fetch() ->> 'next_change_at')::timestamptz = v_soon, 'the nearest bound, nested';
+  assert public.remote_config_fetch() ->> 'next_change_at' = to_char(v_soon at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+         'ISO 8601, UTC';
+  -- It does not depend on whether the condition matches this device.
+  assert public.remote_config_fetch('{"platform": "ios"}') ->> 'next_change_at' = public.remote_config_fetch() ->> 'next_change_at',
+         'the same for every context';
+
+  -- A bound that has passed is no change to come, and now is not to come
+  -- either: an "after" now is in effect, a "before" now is over.
+  insert into public.remote_config_conditions (name, priority, rule) values
+    ('nc_past',   73, jsonb_build_object('time', jsonb_build_object(
+       'after', v_now - interval '1 hour', 'before', v_now - interval '1 second'))),
+    ('nc_after',  74, jsonb_build_object('time', jsonb_build_object('after', v_now))),
+    ('nc_before', 75, jsonb_build_object('time', jsonb_build_object('before', v_now)));
+  assert (public.remote_config_fetch() ->> 'next_change_at')::timestamptz = v_soon, 'past bounds and now are ignored';
+
+  -- A time rule changes nothing else that fetch returns.
+  assert public.remote_config_fetch() -> 'values' = v_values, 'the values are the same';
+  assert public.remote_config_fetch() -> 'version' = to_jsonb((select version from public.remote_config_settings)), 'the version';
+
+  delete from public.remote_config_conditions where name in ('nc_nested', 'nc_window');
+  assert public.remote_config_fetch() ->> 'next_change_at' = '2999-01-01T00:00:00.000000Z', 'the next one after it';
+  delete from public.remote_config_conditions where name like 'nc\_%';
+  assert public.remote_config_fetch() -> 'next_change_at' = 'null'::jsonb, 'back to none';
+end
+$$;
+
 -- =============================================================================
 -- Types
 -- =============================================================================
@@ -998,12 +1053,13 @@ begin
 end
 $$;
 
-\echo '== fetch returns the version beside the values, and nothing else'
+\echo '== fetch returns the version and the next change beside the values, and nothing else'
 do $$
 declare
   v_fetch jsonb := public.remote_config_fetch('{"platform": "android"}');
 begin
-  assert (select array_agg(k order by k) from jsonb_object_keys(v_fetch) k) = array['values', 'version'], 'values and version';
+  assert (select array_agg(k order by k) from jsonb_object_keys(v_fetch) k) = array['next_change_at', 'values', 'version'],
+         'values, version and next_change_at';
   assert v_fetch -> 'version' = to_jsonb((select version from public.remote_config_settings)), 'the current version';
 end
 $$;
@@ -1112,7 +1168,8 @@ begin
   assert (select count(*) from public.remote_config_parameters) + (select count(*) from public.remote_config_conditions)
          + (select count(*) from public.remote_config_conditional_values)
          + (select count(*) from public.remote_config_user_lists) = 0, 'every table is empty';
-  assert public.remote_config_fetch() = jsonb_build_object('values', '{}'::jsonb, 'version', v_now + 1), 'fetch has no values';
+  assert public.remote_config_fetch() = jsonb_build_object('values', '{}'::jsonb, 'version', v_now + 1, 'next_change_at', null),
+         'fetch has no values';
 
   perform test.act_as('service_role');
   perform public.remote_config_rollback(v_now);

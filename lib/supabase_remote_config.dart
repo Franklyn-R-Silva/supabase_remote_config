@@ -71,6 +71,9 @@ class RemoteConfig {
   RealtimeChannel? _channel;
   AppLifecycleListener? _lifecycle;
   Timer? _debounce;
+  // When the last fetch said a time window starts or ends, if it did.
+  DateTime? _nextChange;
+  Timer? _nextChangeTimer;
 
   /// Loads the values activated last time from disk, so the app starts
   /// offline with them, and returns without touching the network. It never
@@ -221,9 +224,35 @@ class RemoteConfig {
         response,
       ),
     };
+    // Anything but a timestamp schedules nothing.
+    _nextChange = switch (response['next_change_at']) {
+      final String at => DateTime.tryParse(at),
+      _ => null,
+    };
     _lastUser = user;
     _sinceFetch = Stopwatch()..start();
+    _scheduleNextChange();
   }
+
+  // shortcut: trusts the device clock. One that runs more than the jitter
+  // ahead of the server fetches before the change, and the instant is then
+  // already past here, so it waits for the next fetch or resume.
+  void _scheduleNextChange() {
+    _nextChangeTimer?.cancel();
+    _nextChangeTimer = null;
+    final wait = _nextChange?.difference(DateTime.now());
+    if (wait == null || wait <= Duration.zero || !_updates.hasListener) return;
+    // The jitter keeps devices from fetching in the same second. The cap
+    // keeps a far date from making a huge timer, which web fires at once
+    // past 24.8 days: the fetch at the cap schedules what is left.
+    final delay = wait + Duration(milliseconds: _random.nextInt(60000));
+    _nextChangeTimer = Timer(delay > _maxWait ? _maxWait : delay, () {
+      _nextChangeTimer = null;
+      unawaited(_refetch());
+    });
+  }
+
+  static const _maxWait = Duration(hours: 24);
 
   /// Makes the last fetched values the active ones and caches them on disk,
   /// for this Supabase project and signed-in user only.
@@ -280,6 +309,13 @@ class RemoteConfig {
   /// wait share that one fetch. The same refetch runs when the app is shown
   /// again after being hidden, since a signal may have been missed then.
   ///
+  /// A time condition changes the values at a set moment with no table
+  /// change, so no signal. `remote_config_fetch` also returns the next such
+  /// moment, and while someone listens, the client refetches then, after a
+  /// random 0 to 60 seconds so that the devices do not all fetch at the same
+  /// moment. Each fetch replaces that wait, and a wait beyond 24 hours is
+  /// cut to 24, then the fetch there schedules what is left.
+  ///
   /// A refetch that fails is dropped without an error: the next signal or
   /// resume tries again, and [fetch] reports errors.
   ///
@@ -298,11 +334,15 @@ class RemoteConfig {
         .subscribe();
     // A signal sent while the app was hidden may never have arrived.
     _lifecycle = AppLifecycleListener(onShow: handleChangeSignal);
+    // A fetch before the first listener may have found a change to come.
+    _scheduleNextChange();
   }
 
   void _unsubscribe() {
     _debounce?.cancel();
     _debounce = null;
+    _nextChangeTimer?.cancel();
+    _nextChangeTimer = null;
     _lifecycle?.dispose();
     _lifecycle = null;
     final channel = _channel;
