@@ -10,17 +10,9 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase/supabase.dart';
 
-/// Where the value of a key comes from.
-enum RemoteConfigSource {
-  /// The values last activated from `remote_config_fetch` have the key.
-  remote,
+import 'src/config_values.dart';
 
-  /// Only the in-code defaults have the key.
-  defaults,
-
-  /// Neither has the key, so the getters return the type's zero value.
-  none,
-}
+export 'src/config_values.dart' show RemoteConfigSource;
 
 /// Parameters that `remote_config_fetch` resolves on Supabase, with in-code
 /// defaults and the last activated values cached on disk.
@@ -47,10 +39,12 @@ class RemoteConfig {
     this._minimumFetchInterval,
     this._fetchTimeout,
     this._prefs,
+    this._installId,
     this._active,
   );
 
   static const _cacheKey = 'supabase_remote_config.active';
+  static const _installIdKey = 'supabase_remote_config.install_id';
 
   final SupabaseClient _client;
   final Map<String, Object?> _defaults;
@@ -59,6 +53,8 @@ class RemoteConfig {
   final Duration _fetchTimeout;
   // Null when the store could not be read: the app runs without a cache.
   final SharedPreferences? _prefs;
+  // Who this install is for rollouts when nobody is signed in.
+  final String _installId;
   Map<String, Object?> _active;
   Map<String, Object?>? _fetched;
   // Monotonic, so a device clock set back cannot stop fetches.
@@ -83,10 +79,11 @@ class RemoteConfig {
   /// offline with them, and returns without touching the network. It never
   /// throws: an unreadable cache starts from the defaults.
   ///
-  /// [appVersion] is sent to `remote_config_fetch` with the platform and the
-  /// device locale. [fetch] does nothing while the last successful fetch is
-  /// younger than [minimumFetchInterval]; the first fetch after launch always
-  /// goes out. A fetch that takes longer than [fetchTimeout] fails.
+  /// [appVersion] is sent to `remote_config_fetch` with the platform, the
+  /// device locale and a random install id, which rollouts use for devices
+  /// that nobody is signed in on. [fetch] does nothing while the last
+  /// successful fetch is younger than [minimumFetchInterval]; the first fetch
+  /// after launch always goes out. A fetch that takes longer than [fetchTimeout] fails.
   ///
   /// Calls `WidgetsFlutterBinding.ensureInitialized()`, so it can run before
   /// `runApp`.
@@ -115,8 +112,31 @@ class RemoteConfig {
       minimumFetchInterval,
       fetchTimeout,
       prefs,
+      await _loadInstallId(prefs),
       cached ?? {},
     );
+  }
+
+  /// The id made on first launch and kept in [prefs]: 128 random bits as hex.
+  /// A store that cannot be read or written leaves an id for this run only.
+  static Future<String> _loadInstallId(SharedPreferences? prefs) async {
+    try {
+      final saved = prefs?.getString(_installIdKey);
+      if (saved != null && saved.isNotEmpty) return saved;
+    } catch (_) {
+      // Made again below.
+    }
+    final random = Random.secure();
+    final id = [
+      for (var i = 0; i < 16; i++)
+        random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ].join();
+    try {
+      await prefs?.setString(_installIdKey, id);
+    } catch (_) {
+      // Best effort: it is the same id until the app closes.
+    }
+    return id;
   }
 
   /// The cached values, if they were saved for this project and user.
@@ -132,19 +152,8 @@ class RemoteConfig {
         _ => null,
       };
 
-  /// A read-only deep copy, so callers cannot change the active values or
-  /// the defaults through what [getJson] returns or the map they passed.
-  static Map<String, Object?> _frozen(Map<Object?, Object?> map) =>
-      Map<String, Object?>.unmodifiable({
-        for (final MapEntry(:key, :value) in map.entries)
-          key as String: _freeze(value),
-      });
-
-  static Object? _freeze(Object? value) => switch (value) {
-    Map() => _frozen(value),
-    List() => List<Object?>.unmodifiable(value.map(_freeze)),
-    _ => value,
-  };
+  // A read-only deep copy, shared with the testing fake: see config_values.
+  static const _frozen = frozen;
 
   /// The signed-in user's id; null when signed out, or for a client built
   /// with `accessToken`, which has no `auth`.
@@ -200,6 +209,7 @@ class RemoteConfig {
               'app_version': _appVersion,
               'locale': WidgetsBinding.instance.platformDispatcher.locale
                   .toLanguageTag(),
+              'install_id': _installId,
             },
           },
         )
@@ -364,58 +374,32 @@ class RemoteConfig {
     }
     final fetched = _fetched;
     if (fetched == null) return; // Activated by the app meanwhile.
-    final changed = {
-      for (final key in {..._active.keys, ...fetched.keys})
-        if (_active.containsKey(key) != fetched.containsKey(key) ||
-            jsonEncode(_active[key]) != jsonEncode(fetched[key]))
-          key,
-    };
+    final changed = changedKeys(_active, fetched);
     if (changed.isNotEmpty) _updates.add(Set.unmodifiable(changed));
   }
 
   /// Where [key]'s value comes from. A value of the wrong type still reports
   /// its source, while the getter falls back to the default, then to the
   /// type's zero value.
-  RemoteConfigSource getSource(String key) => _active.containsKey(key)
-      ? RemoteConfigSource.remote
-      : _defaults.containsKey(key)
-      ? RemoteConfigSource.defaults
-      : RemoteConfigSource.none;
+  RemoteConfigSource getSource(String key) => _values.getSource(key);
+
+  ConfigValues get _values => ConfigValues(_active, _defaults);
 
   /// The value of [key] if it is a bool, else the default's, else `false`.
-  bool getBool(String key) => _get(key, (v) => v is bool ? v : null) ?? false;
+  bool getBool(String key) => _values.getBool(key);
 
   /// The value of [key] if it is a whole number, else the default's, else `0`.
   /// A fraction such as `2.5` falls back instead of being truncated, and so
   /// does a number beyond ±(2^53 - 1), which web and native read differently.
-  int getInt(String key) =>
-      _get(
-        key,
-        (v) => switch (v) {
-          int i when -_maxSafeInt <= i && i <= _maxSafeInt => i,
-          double d when d.abs() <= _maxSafeInt && d == d.truncateToDouble() =>
-            d.toInt(),
-          _ => null,
-        },
-      ) ??
-      0;
-
-  // The largest integer a JavaScript number holds exactly.
-  static const _maxSafeInt = 9007199254740991;
+  int getInt(String key) => _values.getInt(key);
 
   /// The value of [key] if it is a number, else the default's, else `0.0`.
-  double getDouble(String key) =>
-      _get(key, (v) => v is num ? v.toDouble() : null) ?? 0.0;
+  double getDouble(String key) => _values.getDouble(key);
 
   /// The value of [key] if it is a string, else the default's, else `''`.
-  String getString(String key) =>
-      _get(key, (v) => v is String ? v : null) ?? '';
+  String getString(String key) => _values.getString(key);
 
   /// The value of [key] if it is a JSON object or array (a `Map` or a `List`),
   /// else the default's, else `null`. It is read-only.
-  Object? getJson(String key) =>
-      _get(key, (v) => v is Map || v is List ? v : null);
-
-  T? _get<T>(String key, T? Function(Object?) typed) =>
-      typed(_active[key]) ?? typed(_defaults[key]);
+  Object? getJson(String key) => _values.getJson(key);
 }

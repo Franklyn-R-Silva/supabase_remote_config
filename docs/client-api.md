@@ -70,13 +70,11 @@ change the active values by accident.
 in memory:
 
 ```json
-{"platform": "android", "app_version": "1.4.0", "locale": "pt-BR"}
+{"platform": "android", "app_version": "1.4.0", "locale": "pt-BR", "install_id": "9f2c…"}
 ```
 
-Rules only read `platform` today. The app version and locale are sent
-already, so the conditions in
-[#3](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/3) can
-use them without a new client.
+`install_id` is 128 random bits, made once and kept in `shared_preferences`;
+[rollouts](rules.md#rollouts) use it when nobody is signed in.
 
 `activate()` makes the fetched values the active ones. The two are apart so
 the app decides when values change: a screen does not switch texts or
@@ -156,3 +154,27 @@ whatever `minimumFetchInterval` says, when:
 
 A refetch that fails is dropped without an error: the next signal or resume
 tries again.
+
+## Testing
+
+`package:supabase_remote_config/testing.dart` has `FakeRemoteConfig`, a
+`RemoteConfig` that keeps its values in memory and never touches the network
+or the disk. Pass it where your code takes a `RemoteConfig`; the getters,
+`getSource`, `fetch`, `activate` and `onConfigUpdated` behave as the real
+ones do.
+
+```dart
+final config = FakeRemoteConfig(
+  values: {'new_checkout': false},
+  defaults: {'max_items': 20},
+);
+expect(config.getBool('new_checkout'), isFalse);
+
+// The server changed: emits {'new_checkout'} on onConfigUpdated.
+config.setValues({'new_checkout': true});
+await config.activate();
+expect(config.getBool('new_checkout'), isTrue);
+```
+
+`setValues` takes all the values the server would return, so a key left out
+counts as removed. As with a live update, they wait for `activate()`.

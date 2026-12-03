@@ -70,6 +70,12 @@
 --   {"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}}
 --                                          now is at or after "after" and before "before";
 --                                          either bound may be left out, not both
+--   {"rollout": {"salt": "new_ui", "percent": 10}}
+--                                          a stable share of the users: the id (see below) and
+--                                          the salt make a bucket from 0 to 9999, and the rule
+--                                          matches when the bucket is below percent * 100.
+--                                          percent is a number from 0 to 100, the salt a
+--                                          non-empty string
 --
 -- Versions have one to four numbers separated by dots and compare number by
 -- number: 2.10.0 is above 2.9.0, and a missing number is 0 (2.3 is 2.3.0).
@@ -77,10 +83,19 @@
 -- bounds are ISO 8601 with an offset (Z, +02:00): a bound without one would
 -- depend on each session's time zone.
 --
+-- A rollout hashes the salt and the id with md5, which never changes between
+-- Postgres versions, so a user keeps their bucket for good. The same salt
+-- gives the same users every time, and raising percent keeps everyone who was
+-- already in. Another salt picks other users. The id is the signed-in user's
+-- (auth.uid()), else the context's "install_id" string; with neither the rule
+-- is false, even at 100.
+--
 -- Who says what: platform, app_version and locale come from the context, which
 -- is whatever the client sends, so a user can fake them. user, user_list and
 -- signed_in read the JWT of the request (auth.uid()), never the context, and
--- time reads the database clock. An "in" list holds strings only, and a
+-- time reads the database clock. A rollout reads the JWT for a signed-in
+-- user, and the context's install_id for everyone else, so a signed-out
+-- client can choose its own bucket. An "in" list holds strings only, and a
 -- context value that is not a JSON string never matches.
 --
 -- A rule that is not in this list, is built wrong, or sits in more than 32
@@ -284,7 +299,7 @@ begin
     return jsonb_typeof(v_arg) = 'string';
   elsif v_op = 'signed_in' then
     return jsonb_typeof(v_arg) = 'boolean';
-  elsif v_op not in ('platform', 'app_version', 'locale', 'country', 'user', 'time')
+  elsif v_op not in ('platform', 'app_version', 'locale', 'country', 'user', 'time', 'rollout')
         or jsonb_typeof(v_arg) is distinct from 'object' then
     return false;
   end if;
@@ -303,6 +318,13 @@ begin
                         where key not in ('after', 'before')
                            or jsonb_typeof(value) <> 'string'
                            or public.remote_config_parse_time(value #>> '{}') is null);
+  elsif v_op = 'rollout' then
+    -- {"salt": "<text>", "percent": <0 to 100>}, both. A case, not an and:
+    -- the cast must not run on a percent that is not a number.
+    return (select count(*) from jsonb_object_keys(v_arg)) = 2
+       and coalesce(jsonb_typeof(v_arg -> 'salt') = 'string' and v_arg ->> 'salt' <> '', false)
+       and case when jsonb_typeof(v_arg -> 'percent') = 'number'
+                then (v_arg ->> 'percent')::numeric between 0 and 100 else false end;
   end if;
 
   -- {"in": ["<string>", ...]}; ids are uuids.
@@ -365,7 +387,8 @@ begin
   end if;
 
   v_key := case v_op when 'platform' then 'platform' when 'app_version' then 'app_version'
-                     when 'locale' then 'locale' when 'country' then 'locale' end;
+                     when 'locale' then 'locale' when 'country' then 'locale'
+                     when 'rollout' then 'install_id' end;
   v_text := case when jsonb_typeof(p_context -> v_key) = 'string' then p_context ->> v_key end;
 
   -- A null in any of these is a miss: nothing equals it.
@@ -388,6 +411,14 @@ begin
       -- A missing bound is null here, which is no bound.
       return coalesce(now() >= public.remote_config_parse_time(v_arg ->> 'after'), true)
          and coalesce(now() < public.remote_config_parse_time(v_arg ->> 'before'), true);
+    when 'rollout' then
+      -- The signed-in user, never the context's word for it; an empty
+      -- install_id is no id. null || ... is null, so no id is false.
+      v_text := coalesce(auth.uid()::text, nullif(v_text, ''));
+      return coalesce(
+        ('x' || left(md5((v_arg ->> 'salt') || ':' || v_text), 8))::bit(32)::bigint % 10000
+          < (v_arg ->> 'percent')::numeric * 100,
+        false);
     when 'app_version' then
       v_ver := public.remote_config_parse_version(v_text);
       select key, public.remote_config_parse_version(value #>> '{}') into v_cmp, v_want from jsonb_each(v_arg);
