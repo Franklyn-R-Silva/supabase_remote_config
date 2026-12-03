@@ -1,8 +1,20 @@
 # supabase_remote_config
 
+[![pub package](https://img.shields.io/pub/v/supabase_remote_config.svg)](https://pub.dev/packages/supabase_remote_config)
+[![pub points](https://img.shields.io/pub/points/supabase_remote_config?label=pub%20points&color=brightgreen)](https://pub.dev/packages/supabase_remote_config/score)
+[![CI](https://github.com/Franklyn-R-Silva/supabase_remote_config/actions/workflows/ci.yaml/badge.svg)](https://github.com/Franklyn-R-Silva/supabase_remote_config/actions/workflows/ci.yaml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Franklyn-R-Silva/supabase_remote_config/badge)](https://scorecard.dev/viewer/?uri=github.com/Franklyn-R-Silva/supabase_remote_config)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Remote Config and feature flags for Flutter on Supabase: conditions, percentage rollouts, A/B tests and live updates over Realtime.
 
-> **Status:** planning, not published yet. See the [0.1.0 plan](../../issues/1).
+## Install
+
+```sh
+flutter pub add supabase_remote_config
+```
+
+> **Status:** planning, not published yet. See the [0.1.0 plan](https://github.com/Franklyn-R-Silva/supabase_remote_config/issues/1).
 
 ## Flutter client
 
