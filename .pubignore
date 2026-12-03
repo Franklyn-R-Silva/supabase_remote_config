@@ -43,3 +43,6 @@ example/linux/
 example/macos/
 example/windows/
 example/web/
+
+# Configures how Context7 indexes the GitHub repo for AI assistants.
+context7.json
