@@ -6,7 +6,9 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:supabase/supabase.dart';
 import 'package:supabase_remote_config/supabase_remote_config.dart';
 
@@ -317,6 +319,28 @@ void main() {
     expect(requests, hasLength(2));
   });
 
+  test('an unreadable store starts from the defaults', () async {
+    SharedPreferences.resetStatic();
+    SharedPreferencesStorePlatform.instance = _FailingStore(reads: true);
+
+    final config = await init(defaults: {'s': 'default'});
+    respond = () => values({'s': 'remote'});
+
+    expect(config.getString('s'), 'default');
+    expect(await config.fetchAndActivate(), isTrue);
+    expect(config.getString('s'), 'remote');
+  });
+
+  test('a failed cache write still activates and reports it', () async {
+    SharedPreferences.resetStatic();
+    SharedPreferencesStorePlatform.instance = _FailingStore(reads: false);
+    final config = await init(defaults: {'s': 'default'});
+    respond = () => values({'s': 'remote'});
+
+    expect(await config.fetchAndActivate(), isTrue);
+    expect(config.getString('s'), 'remote');
+  });
+
   test('a corrupt cache starts from the defaults', () async {
     SharedPreferences.setMockInitialValues({
       'supabase_remote_config.active': '{not json',
@@ -353,4 +377,21 @@ void main() {
       );
     });
   }
+}
+
+/// A store whose writes fail, and its reads too when [reads] is set, as a
+/// full or blocked web localStorage or a corrupt preferences file does.
+class _FailingStore extends InMemorySharedPreferencesStore {
+  _FailingStore({required this.reads}) : super.empty();
+
+  final bool reads;
+
+  @override
+  Future<Map<String, Object>> getAll() => reads
+      ? Future.error(PlatformException(code: 'SecurityError'))
+      : super.getAll();
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) =>
+      Future.error(PlatformException(code: 'QuotaExceededError'));
 }

@@ -53,7 +53,8 @@ class RemoteConfig {
   final String _appVersion;
   final Duration _minimumFetchInterval;
   final Duration _fetchTimeout;
-  final SharedPreferences _prefs;
+  // Null when the store could not be read: the app runs without a cache.
+  final SharedPreferences? _prefs;
   Map<String, Object?> _active;
   Map<String, Object?>? _fetched;
   // Monotonic, so a device clock set back cannot stop fetches.
@@ -63,7 +64,8 @@ class RemoteConfig {
   Future<void>? _inFlight;
 
   /// Loads the values activated last time from disk, so the app starts
-  /// offline with them, and returns without touching the network.
+  /// offline with them, and returns without touching the network. It never
+  /// throws: an unreadable cache starts from the defaults.
   ///
   /// [appVersion] is sent to `remote_config_fetch` with the platform and the
   /// device locale. [fetch] does nothing while the last successful fetch is
@@ -81,7 +83,15 @@ class RemoteConfig {
   }) async {
     // The cache and the device locale need it, also where no channel does.
     WidgetsFlutterBinding.ensureInitialized();
-    final prefs = await SharedPreferences.getInstance();
+    SharedPreferences? prefs;
+    Map<String, Object?>? cached;
+    try {
+      prefs = await SharedPreferences.getInstance();
+      cached = _decode(prefs.getString(_cacheKey), client);
+    } catch (_) {
+      // The cache is a convenience: an unreadable store or a corrupt cache
+      // must not stop the app from starting.
+    }
     return RemoteConfig._(
       client,
       defaults,
@@ -89,15 +99,13 @@ class RemoteConfig {
       minimumFetchInterval,
       fetchTimeout,
       prefs,
-      _decode(prefs.getString(_cacheKey), client) ?? {},
+      cached ?? {},
     );
   }
 
   /// The cached values, if they were saved for this project and user.
-  static Map<String, Object?>? _decode(String? json, SupabaseClient client) {
-    if (json == null) return null;
-    try {
-      return switch (jsonDecode(json)) {
+  static Map<String, Object?>? _decode(String? json, SupabaseClient client) =>
+      switch (json == null ? null : jsonDecode(json)) {
         {
           'project': final String project,
           'user': final String? user,
@@ -107,10 +115,6 @@ class RemoteConfig {
           values,
         _ => null,
       };
-    } on FormatException {
-      return null; // A corrupt cache must not stop the app from starting.
-    }
-  }
 
   /// The signed-in user's id; null when signed out, or for a client built
   /// with `accessToken`, which has no `auth`.
@@ -184,7 +188,8 @@ class RemoteConfig {
   /// for this Supabase project and signed-in user only.
   ///
   /// Returns whether the active values changed. Values fetched for a user
-  /// who has signed out since are dropped.
+  /// who has signed out since are dropped. A failed cache write is ignored:
+  /// the values are active, only the next launch starts without them.
   Future<bool> activate() async {
     final fetched = _fetched;
     _fetched = null;
@@ -193,14 +198,18 @@ class RemoteConfig {
     _active = fetched;
     // Saved even when unchanged: the same values may now belong to a
     // signed-in user, and the next launch only reads that user's cache.
-    await _prefs.setString(
-      _cacheKey,
-      jsonEncode({
-        'project': _client.rest.url,
-        'user': _lastUser,
-        'values': fetched,
-      }),
-    );
+    try {
+      await _prefs?.setString(
+        _cacheKey,
+        jsonEncode({
+          'project': _client.rest.url,
+          'user': _lastUser,
+          'values': fetched,
+        }),
+      );
+    } catch (_) {
+      // Best effort: the values are active even when they cannot be saved.
+    }
     return changed;
   }
 
