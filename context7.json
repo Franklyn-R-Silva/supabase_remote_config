@@ -1,0 +1,15 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "supabase_remote_config",
+  "description": "Firebase-style Remote Config for Flutter on Supabase: parameters and feature flags resolved by a Postgres function, with conditions on platform, app version, locale, country, user, user list and time, percentage rollouts, A/B experiments, live updates over Realtime, history and rollback, and an offline cache.",
+  "folders": ["docs", "example", "lib", "supabase"],
+  "excludeFolders": ["supabase/test"],
+  "excludeFiles": ["CHANGELOG.md"],
+  "rules": [
+    "Run supabase/remote_config.sql once, in the SQL editor or as a migration, before using the client; run it again after upgrading the package.",
+    "Call RemoteConfig.initialize(client, appVersion: ..., defaults: {...}) once at startup, then fetchAndActivate(); the typed getters never throw and fall back to the defaults.",
+    "Targeting lives in Postgres: rows in remote_config_parameters, remote_config_conditions and remote_config_conditional_values. Clients only call remote_config_fetch and never see the rules.",
+    "The user, user_list, signed_in and rollout rules read the request JWT, never the context the client sends.",
+    "In tests, use FakeRemoteConfig from package:supabase_remote_config/testing.dart instead of a Supabase client."
+  ]
+}
