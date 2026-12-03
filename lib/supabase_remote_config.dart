@@ -89,15 +89,15 @@ class RemoteConfig {
   /// Fetches the values for this device without activating them.
   ///
   /// Throws what the call threw (a `PostgrestException`, a network error, or
-  /// a [FormatException] when the response is not an object). The active
-  /// values never change here, so catching the error is enough.
+  /// a [FormatException] when the response is not `{"values": {...}}`). The
+  /// active values never change here, so catching the error is enough.
   Future<void> fetch() async {
     final last = _lastFetch;
     if (last != null &&
         DateTime.now().difference(last) < _minimumFetchInterval) {
       return;
     }
-    final values = await _client.rpc(
+    final response = await _client.rpc(
       'remote_config_fetch',
       params: {
         'p_context': {
@@ -108,13 +108,14 @@ class RemoteConfig {
         },
       },
     );
-    if (values is! Map<String, Object?>) {
-      throw FormatException(
-        'remote_config_fetch did not return an object',
-        values,
-      );
-    }
-    _fetched = values;
+    // Keys beside `values` are metadata, never parameters.
+    _fetched = switch (response) {
+      {'values': final Map<String, Object?> values} => values,
+      _ => throw FormatException(
+        'remote_config_fetch did not return {"values": {...}}',
+        response,
+      ),
+    };
     _lastFetch = DateTime.now();
   }
 

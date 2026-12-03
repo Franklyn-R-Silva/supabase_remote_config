@@ -38,6 +38,9 @@ void main() {
     headers: {'content-type': 'application/json'},
   );
 
+  // A remote_config_fetch response.
+  http.Response values(Map<String, Object?> values) => json({'values': values});
+
   Future<RemoteConfig> init({
     Map<String, Object?> defaults = const {},
     Duration interval = Duration.zero,
@@ -57,7 +60,7 @@ void main() {
   test(
     'calls remote_config_fetch with platform, app version and locale',
     () async {
-      respond = () => json({});
+      respond = () => values({});
       final config = await init();
 
       await config.fetch();
@@ -87,7 +90,7 @@ void main() {
 
   group('getters', () {
     test('return the remote value when its type fits', () async {
-      respond = () => json({
+      respond = () => values({
         'b': true,
         'i': 7,
         'd': 2.5,
@@ -109,7 +112,7 @@ void main() {
 
     test('fall back to the default when the remote type is wrong', () async {
       respond = () =>
-          json({'b': 'yes', 'i': 2.5, 'd': '2.5', 's': 3, 'j': 'x'});
+          values({'b': 'yes', 'i': 2.5, 'd': '2.5', 's': 3, 'j': 'x'});
       final config = await init(
         defaults: {
           'b': true,
@@ -143,7 +146,7 @@ void main() {
     );
 
     test('convert between whole numbers and doubles', () async {
-      respond = () => json({'whole': 10.0, 'int': 3});
+      respond = () => values({'whole': 10.0, 'int': 3});
       final config = await init();
       await config.fetchAndActivate();
 
@@ -152,8 +155,21 @@ void main() {
     });
   });
 
+  test('reads the parameters from values and ignores other keys', () async {
+    respond = () => json({
+      'values': {'s': 'remote'},
+      'next_change_at': '2030-01-01T00:00:00Z',
+    });
+    final config = await init();
+    await config.fetchAndActivate();
+
+    expect(config.getString('s'), 'remote');
+    expect(config.getString('next_change_at'), '');
+    expect(config.getSource('next_change_at'), ValueSource.defaults);
+  });
+
   test('fetch does not change the active values until activate', () async {
-    respond = () => json({'s': 'remote'});
+    respond = () => values({'s': 'remote'});
     final config = await init(defaults: {'s': 'default'});
 
     await config.fetch();
@@ -172,7 +188,7 @@ void main() {
 
     respond = () => throw http.ClientException('offline');
     await expectLater(config.fetch(), throwsA(isA<http.ClientException>()));
-    respond = () => json({});
+    respond = () => values({});
     await config.fetch();
     await config.fetch();
 
@@ -180,7 +196,7 @@ void main() {
   });
 
   test('a new instance starts with the cached active values', () async {
-    respond = () => json({'s': 'remote'});
+    respond = () => values({'s': 'remote'});
     final first = await init();
     await first.fetchAndActivate();
     final prefs = await SharedPreferences.getInstance();
@@ -212,9 +228,10 @@ void main() {
       () => json({'code': 'PGRST202', 'message': 'not found'}, 404),
     ),
     ('response that is not an object', () => json([1, 2])),
+    ('response without a values object', () => json({'s': 'flat'})),
   ]) {
     test('a failed fetch ($name) keeps the active values and throws', () async {
-      respond = () => json({'s': 'remote'});
+      respond = () => values({'s': 'remote'});
       final config = await init(defaults: {'s': 'default'});
       await config.fetchAndActivate();
 
@@ -222,7 +239,7 @@ void main() {
       await expectLater(config.fetchAndActivate(), throwsA(anything));
       expect(config.getString('s'), 'remote');
 
-      respond = () => json({'s': 'again'});
+      respond = () => values({'s': 'again'});
       await config.fetchAndActivate();
       expect(
         config.getString('s'),
