@@ -4,11 +4,11 @@
 
 Install with `flutter pub add supabase_remote_config` and import `package:supabase_remote_config/supabase_remote_config.dart`. Key facts:
 
-- `await RemoteConfig.initialize(client, appVersion: '1.4.0', defaults: {...}, minimumFetchInterval: ...)` loads the cached values and never touches the network. In a `supabase_flutter` app, pass `Supabase.instance.client`.
-- `fetch()` calls `remote_config_fetch` with `{"platform", "app_version", "locale"}` and keeps the result aside; `activate()` makes it active and caches it. `activate()` and `fetchAndActivate()` return whether the active values changed.
-- A failed fetch throws (a `PostgrestException`, a network error, or a `FormatException` for a response that is not an object) and leaves the active values as they were, so wrap it in try/catch.
-- `fetch()` does nothing while the last successful fetch is younger than `minimumFetchInterval` (default 1 hour). The interval is kept in memory, so the first fetch after launch always goes out.
-- `getBool`, `getInt`, `getDouble`, `getString` and `getJson` return the remote value if it has the right type, else the default, else `false` / `0` / `0.0` / `''` / `null`. `getSource(key)` returns `ValueSource.remote` or `ValueSource.defaults`.
+- `await RemoteConfig.initialize(client, appVersion: '1.4.0', defaults: {...}, minimumFetchInterval: ..., fetchTimeout: ...)` loads the cached values and never touches the network. It calls `WidgetsFlutterBinding.ensureInitialized()`, so it can run before `runApp`. In a `supabase_flutter` app, pass `Supabase.instance.client`.
+- `fetch()` calls `remote_config_fetch` with `{"platform", "app_version", "locale"}` and keeps the parameters from the `values` object of its response aside (other top-level keys are ignored); `activate()` makes them active and caches them. `activate()` and `fetchAndActivate()` return whether the active values changed.
+- A failed fetch throws (a `PostgrestException`, a network error, an `AuthException` for an expired session that cannot be refreshed, a `TimeoutException` after `fetchTimeout` (default 60 seconds), or a `FormatException` for a response that is not `{"values": {...}}`) and leaves the active values as they were, so wrap it in try/catch.
+- `fetch()` does nothing while the last successful fetch is younger than `minimumFetchInterval` (default 1 hour). The interval is kept in memory, so the first fetch after launch always goes out. Overlapping `fetch()` calls share one request.
+- `getBool`, `getInt`, `getDouble`, `getString` and `getJson` return the remote value if it has the right type, else the default, else `false` / `0` / `0.0` / `''` / `null`. `getSource(key)` returns `RemoteConfigSource.remote` when the active values have the key, `RemoteConfigSource.defaults` when only the defaults have it, and `RemoteConfigSource.none` when neither does.
 
 ## Docs
 
