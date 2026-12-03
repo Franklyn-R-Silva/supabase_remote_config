@@ -33,6 +33,12 @@
 -- Anything else is false: a rule this version does not know never matches.
 -- So is a rule inside more than 32 nested all/any: an over-deep rule makes
 -- only its own condition false, instead of failing the whole fetch.
+--
+-- Live updates: where the realtime schema exists (Supabase projects have it),
+-- every statement that changes one of these tables sends an empty private
+-- broadcast, event 'changed' on topic 'remote_config'. Apps that listen fetch
+-- again; no config travels over the socket. Clients can receive on that topic
+-- and cannot send on it, so no one can fake the signal.
 
 begin;
 
@@ -194,5 +200,55 @@ revoke all on function public.remote_config_fetch(jsonb) from public, anon, auth
 -- service_role by name too: without default grants, the revoke from public
 -- takes away its only one.
 grant execute on function public.remote_config_fetch(jsonb) to anon, authenticated, service_role;
+
+-- =============================================================================
+-- Live updates
+-- =============================================================================
+
+-- Only where Supabase Realtime is installed: plain Postgres has no realtime
+-- schema. Run this script again after enabling it.
+do $install$
+declare
+  v_table text;
+begin
+  if to_regclass('realtime.messages') is null then
+    return;
+  end if;
+
+  -- security definer, so the signal does not depend on what the writer may do
+  -- in the realtime schema. Statement level: a bulk edit sends one message.
+  create or replace function public.remote_config_notify_changed()
+  returns trigger
+  language plpgsql
+  security definer
+  set search_path = ''
+  as $fn$
+  begin
+    perform realtime.send('{}'::jsonb, 'changed', 'remote_config', true);
+    return null;
+  end;
+  $fn$;
+  revoke all on function public.remote_config_notify_changed() from public, anon, authenticated;
+
+  -- Never a table that apps write to, such as assignments or exposures: each
+  -- of their rows would make every device fetch again.
+  foreach v_table in array array['remote_config_parameters', 'remote_config_conditions',
+                                 'remote_config_conditional_values', 'remote_config_user_lists'] loop
+    if to_regclass('public.' || v_table) is not null then
+      execute format('drop trigger if exists remote_config_changed on public.%I', v_table);
+      execute format('create trigger remote_config_changed
+                        after insert or update or delete or truncate on public.%I
+                        for each statement execute function public.remote_config_notify_changed()', v_table);
+    end if;
+  end loop;
+
+  -- Realtime Authorization: a private channel joins only if a policy lets
+  -- the role select on its topic. No insert policy, so clients cannot send.
+  drop policy if exists "remote_config: clients receive changes" on realtime.messages;
+  create policy "remote_config: clients receive changes"
+    on realtime.messages for select to anon, authenticated
+    using ((select realtime.topic()) = 'remote_config' and realtime.messages.extension = 'broadcast');
+end
+$install$;
 
 commit;
