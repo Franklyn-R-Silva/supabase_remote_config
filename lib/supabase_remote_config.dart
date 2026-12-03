@@ -56,7 +56,10 @@ class RemoteConfig {
   final SharedPreferences _prefs;
   Map<String, Object?> _active;
   Map<String, Object?>? _fetched;
-  DateTime? _lastFetch;
+  // Monotonic, so a device clock set back cannot stop fetches.
+  Stopwatch? _sinceFetch;
+  // Whose values the last successful fetch returned.
+  String? _lastUser;
   Future<void>? _inFlight;
 
   /// Loads the values activated last time from disk, so the app starts
@@ -86,25 +89,44 @@ class RemoteConfig {
       minimumFetchInterval,
       fetchTimeout,
       prefs,
-      _decode(prefs.getString(_cacheKey)) ?? {},
+      _decode(prefs.getString(_cacheKey), client) ?? {},
     );
   }
 
-  static Map<String, Object?>? _decode(String? json) {
+  /// The cached values, if they were saved for this project and user.
+  static Map<String, Object?>? _decode(String? json, SupabaseClient client) {
     if (json == null) return null;
     try {
-      final value = jsonDecode(json);
-      return value is Map<String, Object?> ? value : null;
+      return switch (jsonDecode(json)) {
+        {
+          'project': final String project,
+          'user': final String? user,
+          'values': final Map<String, Object?> values,
+        }
+            when project == client.rest.url && user == _userOf(client) =>
+          values,
+        _ => null,
+      };
     } on FormatException {
       return null; // A corrupt cache must not stop the app from starting.
+    }
+  }
+
+  /// The signed-in user's id; null when signed out, or for a client built
+  /// with `accessToken`, which has no `auth`.
+  static String? _userOf(SupabaseClient client) {
+    try {
+      return client.auth.currentUser?.id;
+    } on AuthException {
+      return null;
     }
   }
 
   /// Fetches the values for this device without activating them.
   ///
   /// Does nothing while the last successful fetch is younger than the
-  /// `minimumFetchInterval`. A call made while another is in flight shares
-  /// its request.
+  /// `minimumFetchInterval`, unless another user has signed in or out since.
+  /// A call made while another is in flight shares its request.
   ///
   /// Throws when the fetch fails:
   ///
@@ -122,9 +144,11 @@ class RemoteConfig {
       _inFlight ??= _fetch().whenComplete(() => _inFlight = null);
 
   Future<void> _fetch() async {
-    final last = _lastFetch;
-    if (last != null &&
-        DateTime.now().difference(last) < _minimumFetchInterval) {
+    final user = _userOf(_client);
+    final since = _sinceFetch;
+    if (since != null &&
+        user == _lastUser &&
+        since.elapsed < _minimumFetchInterval) {
       return;
     }
     final response = await _client
@@ -142,6 +166,8 @@ class RemoteConfig {
           },
         )
         .timeout(_fetchTimeout);
+    // Signed in or out during the call: these values are someone else's.
+    if (_userOf(_client) != user) return _fetch();
     // Keys beside `values` are metadata, never parameters.
     _fetched = switch (response) {
       {'values': final Map<String, Object?> values} => values,
@@ -150,21 +176,32 @@ class RemoteConfig {
         response,
       ),
     };
-    _lastFetch = DateTime.now();
+    _lastUser = user;
+    _sinceFetch = Stopwatch()..start();
   }
 
-  /// Makes the last fetched values the active ones and caches them on disk.
+  /// Makes the last fetched values the active ones and caches them on disk,
+  /// for this Supabase project and signed-in user only.
   ///
-  /// Returns whether the active values changed.
+  /// Returns whether the active values changed. Values fetched for a user
+  /// who has signed out since are dropped.
   Future<bool> activate() async {
     final fetched = _fetched;
     _fetched = null;
-    if (fetched == null) return false;
-    final json = jsonEncode(fetched);
-    if (json == jsonEncode(_active)) return false;
+    if (fetched == null || _lastUser != _userOf(_client)) return false;
+    final changed = jsonEncode(fetched) != jsonEncode(_active);
     _active = fetched;
-    await _prefs.setString(_cacheKey, json);
-    return true;
+    // Saved even when unchanged: the same values may now belong to a
+    // signed-in user, and the next launch only reads that user's cache.
+    await _prefs.setString(
+      _cacheKey,
+      jsonEncode({
+        'project': _client.rest.url,
+        'user': _lastUser,
+        'values': fetched,
+      }),
+    );
+    return changed;
   }
 
   /// [fetch], then [activate]. Returns whether the active values changed.

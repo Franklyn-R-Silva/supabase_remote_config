@@ -16,22 +16,32 @@ void main() {
 
   final requests = <http.Request>[];
   late FutureOr<http.Response> Function() respond;
-  final client = SupabaseClient(
-    'https://project.supabase.co',
-    'anon-key',
-    httpClient: MockClient((request) async {
-      requests.add(request);
-      final response = await respond();
-      // postgrest reads response.request, which a bare Response lacks.
-      return http.Response(
-        response.body,
-        response.statusCode,
-        headers: response.headers,
-        request: request,
-      );
-    }),
-  );
+  final httpClient = MockClient((request) async {
+    requests.add(request);
+    final response = await respond();
+    // postgrest reads response.request, which a bare Response lacks.
+    return http.Response(
+      response.body,
+      response.statusCode,
+      headers: response.headers,
+      request: request,
+    );
+  });
+  SupabaseClient newClient([String url = 'https://project.supabase.co']) =>
+      SupabaseClient(url, 'anon-key', httpClient: httpClient);
+  final client = newClient();
   tearDownAll(client.dispose);
+
+  // Signs [id] in without the network: a token with no expiry is never
+  // refreshed.
+  Future<void> signIn(SupabaseClient client, String id) =>
+      client.auth.recoverSession(
+        jsonEncode({
+          'access_token': 'token-$id',
+          'token_type': 'bearer',
+          'user': {'id': id, 'aud': 'authenticated'},
+        }),
+      );
 
   http.Response json(Object? body, [int status = 200]) => http.Response(
     jsonEncode(body),
@@ -46,8 +56,9 @@ void main() {
     Map<String, Object?> defaults = const {},
     Duration interval = Duration.zero,
     Duration timeout = const Duration(seconds: 60),
+    SupabaseClient? on,
   }) => RemoteConfig.initialize(
-    client,
+    on ?? client,
     appVersion: '1.2.3',
     defaults: defaults,
     minimumFetchInterval: interval,
@@ -246,6 +257,64 @@ void main() {
 
     expect(second.getString('s'), 'remote');
     expect(second.getSource('s'), RemoteConfigSource.remote);
+  });
+
+  test('a cache saved for another project or user is ignored', () async {
+    for (final (project, user) in [
+      ('https://other.supabase.co/rest/v1', null),
+      ('https://project.supabase.co/rest/v1', 'someone'),
+    ]) {
+      SharedPreferences.setMockInitialValues({
+        'supabase_remote_config.active': jsonEncode({
+          'project': project,
+          'user': user,
+          'values': {'s': 'cached'},
+        }),
+      });
+      final config = await init(defaults: {'s': 'default'});
+
+      expect(config.getString('s'), 'default', reason: '$project $user');
+    }
+  });
+
+  test('a sign-in skips the interval and is cached for that user', () async {
+    final authed = newClient();
+    addTearDown(authed.dispose);
+    final config = await init(on: authed, interval: const Duration(hours: 1));
+    respond = () => values({'beta': false});
+    await config.fetchAndActivate();
+
+    await signIn(authed, 'user-b');
+    respond = () => values({'beta': true});
+    expect(await config.fetchAndActivate(), isTrue);
+    expect(requests, hasLength(2));
+
+    final restarted = await init(on: authed);
+    expect(restarted.getBool('beta'), isTrue);
+    final other = newClient();
+    addTearDown(other.dispose);
+    expect(
+      (await init(on: other)).getBool('beta'),
+      isFalse,
+      reason: 'signed out, so not user-b\'s cache',
+    );
+  });
+
+  test('a fetch that ends after a sign-in fetches for the new user', () async {
+    final authed = newClient();
+    addTearDown(authed.dispose);
+    final config = await init(on: authed);
+    final first = Completer<http.Response>();
+    respond = () => first.future;
+
+    final fetching = config.fetchAndActivate();
+    await signIn(authed, 'user-b');
+    respond = () => values({'beta': true});
+    first.complete(values({'beta': false}));
+
+    expect(await fetching, isTrue);
+    expect(config.getBool('beta'), isTrue);
+    expect(requests, hasLength(2));
   });
 
   test('a corrupt cache starts from the defaults', () async {
