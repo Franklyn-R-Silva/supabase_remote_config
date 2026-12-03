@@ -65,6 +65,46 @@ $$;
 
 \echo '== install the script, then again over what an older install left'
 \ir ../remote_config.sql
+
+-- Without the realtime schema, as on plain Postgres, nothing about live
+-- updates is installed.
+do $$
+begin
+  assert to_regclass('realtime.messages') is null, 'the test starts without realtime';
+  assert to_regprocedure('public.remote_config_notify_changed()') is null, 'no trigger function without realtime';
+  assert not exists (select from pg_trigger where tgname = 'remote_config_changed'), 'no triggers without realtime';
+end
+$$;
+
+-- Supabase's realtime schema, cut down to what the script touches. Like
+-- there, anon and authenticated hold every privilege on messages and RLS is
+-- on, so only the policies decide; service_role holds none, so a write by it
+-- only sends the signal because the trigger function is security definer.
+create schema realtime;
+grant usage on schema realtime to anon, authenticated, service_role;
+create table realtime.messages (
+  id        bigint generated always as identity primary key,
+  topic     text not null,
+  extension text not null,
+  payload   jsonb,
+  event     text,
+  private   boolean not null default false
+);
+alter table realtime.messages enable row level security;
+grant all on realtime.messages to anon, authenticated;
+-- The topic the channel joined, which Realtime sets on the connection.
+create function realtime.topic() returns text language sql stable as $$
+  select nullif(current_setting('realtime.topic', true), '')
+$$;
+create function realtime.send(payload jsonb, event text, topic text, private boolean default true)
+  returns void language sql as $$
+  insert into realtime.messages (topic, extension, payload, event, private)
+  values (topic, 'broadcast', payload, event, private)
+$$;
+-- A table the script only watches when it exists; it stands in for the user
+-- lists, and does nothing once the script creates them.
+create table if not exists public.remote_config_user_lists (name text primary key);
+
 -- The rule function before p_depth, and the priority constraint before it was
 -- deferrable.
 create function public.remote_config_rule_matches(p_rule jsonb, p_context jsonb) returns boolean
@@ -73,12 +113,14 @@ alter table public.remote_config_conditions
   drop constraint remote_config_conditions_priority_key,
   add constraint remote_config_conditions_priority_key unique (priority);
 \ir ../remote_config.sql
+-- Once more, now that realtime and the policy are there.
+\ir ../remote_config.sql
 
 do $$
 begin
   assert (select count(*) from pg_proc
-           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 2,
-         'two functions, no duplicates';
+           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 3,
+         'three functions, no duplicates';
   assert (select bool_and(relrowsecurity) from pg_class
            where oid in ('public.remote_config_parameters'::regclass,
                          'public.remote_config_conditions'::regclass,
@@ -86,6 +128,8 @@ begin
          'RLS on every table';
   assert (select count(*) from pg_policies where tablename like 'remote\_config\_%') = 0,
          'no policies';
+  assert (select count(*) from pg_policies where schemaname = 'realtime' and tablename = 'messages') = 1,
+         'one policy on realtime.messages, however often the script runs';
   assert public.remote_config_fetch() = '{"values": {}}', 'no parameters yet: an empty values object';
 end
 $$;
@@ -313,5 +357,82 @@ begin
   perform test.act_as('postgres');
 end
 $$;
+
+-- =============================================================================
+-- Live updates
+-- =============================================================================
+
+-- Rolled back, so the other sections' data stays what it was.
+begin;
+
+-- How many messages the statement sends.
+create function test.messages_sent_by(p_sql text) returns bigint language plpgsql as $$
+begin
+  truncate realtime.messages;
+  execute p_sql;
+  return (select count(*) from realtime.messages);
+end
+$$;
+
+\echo '== a statement that changes a config table sends one empty private broadcast'
+do $$
+begin
+  assert (select array_agg(tgrelid::regclass::text order by tgrelid::regclass::text) from pg_trigger
+           where tgname = 'remote_config_changed' and tgenabled = 'O')
+       = array['remote_config_conditional_values', 'remote_config_conditions', 'remote_config_parameters',
+               'remote_config_user_lists'],
+         'a trigger on each config table';
+
+  -- Two rows, one message.
+  assert test.messages_sent_by($q$insert into public.remote_config_parameters (key, value_type, default_value)
+                                  values ('p1', 'string', '"a"'), ('p2', 'string', '"b"')$q$) = 1, 'parameters: insert';
+  assert (select jsonb_agg(to_jsonb(m) - 'id') from realtime.messages m)
+       = '[{"topic": "remote_config", "extension": "broadcast", "payload": {}, "event": "changed", "private": true}]',
+         'an empty private broadcast on remote_config';
+  assert test.messages_sent_by($q$update public.remote_config_parameters set description = 'd'$q$) = 1, 'parameters: update';
+  -- The cascade into the values is a statement of its own: one more message.
+  assert test.messages_sent_by($q$delete from public.remote_config_parameters where key in ('p1', 'p2')$q$) = 2, 'parameters: delete';
+
+  assert test.messages_sent_by($q$insert into public.remote_config_conditions (name, priority, rule)
+                                  values ('c1', 90, '{"all": []}'), ('c2', 91, '{"all": []}')$q$) = 1, 'conditions: insert';
+  assert test.messages_sent_by($q$update public.remote_config_conditions set priority = priority + 10$q$) = 1, 'conditions: update';
+  assert test.messages_sent_by($q$delete from public.remote_config_conditions where name in ('c1', 'c2')$q$) = 2, 'conditions: delete';
+
+  assert test.messages_sent_by($q$update public.remote_config_conditional_values set value = value$q$) = 1, 'values: update';
+  assert test.messages_sent_by($q$truncate public.remote_config_conditional_values$q$) = 1, 'values: truncate';
+
+  assert test.messages_sent_by($q$insert into public.remote_config_user_lists values ('beta')$q$) = 1, 'user lists: insert';
+
+  assert test.messages_sent_by($q$select public.remote_config_fetch()$q$) = 0, 'a fetch sends nothing';
+  assert test.messages_sent_by($q$select * from public.remote_config_parameters$q$) = 0, 'a read sends nothing';
+end
+$$;
+
+\echo '== anon and authenticated receive on remote_config only, and cannot send'
+do $$
+declare
+  v_role text;
+begin
+  truncate realtime.messages;
+  insert into public.remote_config_user_lists values ('signal');
+  -- Not a broadcast, so the policy does not cover it.
+  insert into realtime.messages (topic, extension, payload, event, private)
+    values ('remote_config', 'presence', '{}', 'sync', true);
+  foreach v_role in array array['anon', 'authenticated'] loop
+    perform test.act_as(v_role);
+    perform set_config('realtime.topic', 'remote_config', true);
+    assert (select count(*) from realtime.messages) = 1, format('%s receives the broadcast on remote_config', v_role);
+    perform set_config('realtime.topic', 'other', true);
+    assert (select count(*) from realtime.messages) = 0, format('%s receives nothing on another topic', v_role);
+    perform set_config('realtime.topic', '', true);
+    assert (select count(*) from realtime.messages) = 0, format('%s receives nothing without a topic', v_role);
+    perform test.expect_error($q$insert into realtime.messages (topic, extension, payload, event, private)
+                                 values ('remote_config', 'broadcast', '{}', 'changed', true)$q$, '42501');
+    perform test.act_as('postgres');
+  end loop;
+end
+$$;
+
+rollback;
 
 \echo 'All SQL tests passed.'

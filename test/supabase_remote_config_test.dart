@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:supabase/supabase.dart';
 import 'package:supabase_remote_config/supabase_remote_config.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
@@ -420,6 +422,252 @@ void main() {
       );
     });
   }
+
+  group('onConfigUpdated', () {
+    // The Realtime socket opens at once and answers nothing. `sent` holds
+    // what the client wrote to it.
+    final sent = <String>[];
+    var sockets = 0;
+    setUp(() {
+      sent.clear();
+      sockets = 0;
+    });
+    SupabaseClient newLiveClient() {
+      final live = SupabaseClient(
+        'https://project.supabase.co',
+        'anon-key',
+        httpClient: httpClient,
+        realtimeClientOptions: RealtimeClientOptions(
+          transport: (url, headers) {
+            sockets++;
+            return _FakeSocket(sent);
+          },
+        ),
+      );
+      addTearDown(live.dispose);
+      return live;
+    }
+
+    // An instance whose active values are [first], with the next fetch about
+    // to return [next].
+    Future<RemoteConfig> primed(
+      Map<String, Object?> first,
+      Map<String, Object?> next, {
+      Duration interval = const Duration(hours: 1),
+    }) async {
+      respond = () => values(first);
+      final config = await init(on: newLiveClient(), interval: interval);
+      await config.fetchAndActivate();
+      requests.clear();
+      respond = () => values(next);
+      return config;
+    }
+
+    const second = Duration(seconds: 1);
+
+    test(
+      'opens no socket until the first listener, and leaves with the last',
+      () async {
+        final config = await init(on: newLiveClient());
+        await pumpEventQueue();
+        expect(sockets, 0);
+
+        final first = config.onConfigUpdated.listen((_) {});
+        final other = config.onConfigUpdated.listen((_) {});
+        await pumpEventQueue();
+        final joins = sent.where((m) => m.contains('phx_join'));
+        expect(sockets, 1);
+        expect(joins, hasLength(1), reason: 'listeners share the channel');
+        expect(joins.single, contains('realtime:remote_config'));
+        expect(joins.single, contains('"private":true'));
+
+        await first.cancel();
+        await pumpEventQueue();
+        expect(sent.where((m) => m.contains('phx_leave')), isEmpty);
+        await other.cancel();
+        await pumpEventQueue();
+        expect(sent.where((m) => m.contains('phx_leave')), hasLength(1));
+
+        final again = config.onConfigUpdated.listen((_) {});
+        await pumpEventQueue();
+        expect(sent.where((m) => m.contains('phx_join')), hasLength(2));
+        await again.cancel();
+      },
+    );
+
+    test('a signal fetches after 1 to 5 seconds despite the interval, and '
+        'emits the keys that differ without activating', () async {
+      final config = await primed(
+        {
+          'changed': 'old',
+          'removed': true,
+          'same': 1,
+          'nested': {'a': 1, 'b': 2},
+        },
+        {
+          'changed': 'new',
+          'added': 1,
+          'same': 1,
+          'nested': {'a': 1, 'b': 3},
+        },
+      );
+      final updates = <Set<String>>[];
+
+      fakeAsync((async) {
+        final sub = config.onConfigUpdated.listen(updates.add);
+        config.handleChangeSignal();
+
+        async.elapse(second - const Duration(milliseconds: 1));
+        expect(requests, isEmpty, reason: 'it waits at least a second');
+        async.elapse(const Duration(seconds: 4, milliseconds: 1));
+        expect(requests, hasLength(1), reason: 'and at most five seconds');
+        expect(updates, [
+          {'changed', 'removed', 'added', 'nested'},
+        ]);
+        expect(config.getString('changed'), 'old', reason: 'not activated');
+        sub.cancel();
+      });
+
+      expect(await config.activate(), isTrue);
+      expect(config.getString('changed'), 'new');
+    });
+
+    test('signals during the wait share one fetch', () async {
+      final config = await primed({'s': 'old'}, {'s': 'new'});
+
+      fakeAsync((async) {
+        final sub = config.onConfigUpdated.listen((_) {});
+        config.handleChangeSignal();
+        async.elapse(second);
+        config.handleChangeSignal();
+        async.elapse(const Duration(seconds: 5));
+        expect(requests, hasLength(1));
+        sub.cancel();
+      });
+    });
+
+    test('a signal shares a fetch already in flight', () async {
+      final config = await primed(
+        {'s': 'old'},
+        {'s': 'new'},
+        interval: Duration.zero,
+      );
+      final updates = <Set<String>>[];
+
+      fakeAsync((async) {
+        // Made here, so that completing it runs in the fake zone.
+        final reply = Completer<http.Response>();
+        respond = () => reply.future;
+        final sub = config.onConfigUpdated.listen(updates.add);
+        config.fetch();
+        async.flushMicrotasks();
+        config.handleChangeSignal();
+        async.elapse(const Duration(seconds: 5));
+        expect(requests, hasLength(1));
+
+        reply.complete(values({'s': 'new'}));
+        async.flushMicrotasks();
+        expect(updates, [
+          {'s'},
+        ]);
+        sub.cancel();
+      });
+    });
+
+    test(
+      'emits nothing when the fetched values equal the active ones',
+      () async {
+        final config = await primed({'s': 'same'}, {'s': 'same'});
+        final updates = <Set<String>>[];
+
+        fakeAsync((async) {
+          final sub = config.onConfigUpdated.listen(updates.add);
+          config.handleChangeSignal();
+          async.elapse(const Duration(seconds: 5));
+          expect(requests, hasLength(1));
+          expect(updates, isEmpty);
+          sub.cancel();
+        });
+      },
+    );
+
+    test('a failed refetch is dropped, and the next signal works', () async {
+      final config = await primed({'s': 'old'}, {'s': 'new'});
+      final updates = <Set<String>>[];
+      final working = respond;
+
+      fakeAsync((async) {
+        final sub = config.onConfigUpdated.listen(updates.add);
+        respond = () => throw http.ClientException('offline');
+        config.handleChangeSignal();
+        async.elapse(const Duration(seconds: 5));
+        expect(requests, hasLength(1));
+        expect(updates, isEmpty);
+
+        respond = working;
+        config.handleChangeSignal();
+        async.elapse(const Duration(seconds: 5));
+        expect(updates, [
+          {'s'},
+        ]);
+        sub.cancel();
+      });
+    });
+
+    test('does nothing without a listener', () async {
+      final config = await primed({'s': 'old'}, {'s': 'new'});
+
+      fakeAsync((async) {
+        config.handleChangeSignal();
+        async.elapse(const Duration(seconds: 5));
+
+        final sub = config.onConfigUpdated.listen((_) {});
+        config.handleChangeSignal();
+        sub.cancel();
+        async.elapse(const Duration(seconds: 5));
+        expect(requests, isEmpty, reason: 'cancelling stops the wait');
+      });
+    });
+
+    test(
+      'refetches once when the app is shown again, not on a focus change',
+      () async {
+        final config = await primed({'s': 'old'}, {'s': 'new'});
+        final updates = <Set<String>>[];
+        // The states the engine reports, one at a time, as in the app.
+        void lifecycle(List<AppLifecycleState> states) =>
+            states.forEach(binding.handleAppLifecycleStateChanged);
+        const background = [
+          AppLifecycleState.inactive,
+          AppLifecycleState.hidden,
+          AppLifecycleState.paused,
+          AppLifecycleState.hidden,
+          AppLifecycleState.inactive,
+          AppLifecycleState.resumed,
+        ];
+        lifecycle([AppLifecycleState.resumed]);
+
+        fakeAsync((async) {
+          final sub = config.onConfigUpdated.listen(updates.add);
+          lifecycle([AppLifecycleState.inactive, AppLifecycleState.resumed]);
+          async.elapse(const Duration(seconds: 5));
+          expect(requests, isEmpty, reason: 'it was never hidden');
+
+          lifecycle(background);
+          async.elapse(const Duration(seconds: 5));
+          expect(requests, hasLength(1));
+          expect(updates, [
+            {'s'},
+          ]);
+
+          sub.cancel();
+          lifecycle(background);
+          async.elapse(const Duration(seconds: 5));
+          expect(requests, hasLength(1), reason: 'no listener, no refetch');
+        });
+      },
+    );
+  });
 }
 
 /// A store whose writes fail, and its reads too when [reads] is set, as a
@@ -437,4 +685,56 @@ class _FailingStore extends InMemorySharedPreferencesStore {
   @override
   Future<bool> setValue(String valueType, String key, Object value) =>
       Future.error(PlatformException(code: 'QuotaExceededError'));
+}
+
+/// A WebSocket that is open from the start, never receives anything and
+/// keeps what is written to it in [sent].
+class _FakeSocket implements WebSocketChannel {
+  _FakeSocket(this.sent);
+
+  final List<String> sent;
+  final _incoming = StreamController<Object?>();
+
+  @override
+  String? get protocol => null;
+
+  @override
+  int? get closeCode => null;
+
+  @override
+  String? get closeReason => null;
+
+  @override
+  Future<void> get ready => Future.value();
+
+  @override
+  Stream<Object?> get stream => _incoming.stream;
+
+  @override
+  late final WebSocketSink sink = _FakeSink(sent);
+
+  // The rest of StreamChannel, which the client does not use.
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeSink implements WebSocketSink {
+  _FakeSink(this.sent);
+
+  final List<String> sent;
+
+  @override
+  void add(Object? data) => sent.add(data as String);
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {}
+
+  @override
+  Future<void> addStream(Stream<Object?> stream) => stream.drain<void>();
+
+  @override
+  Future<void> close([int? closeCode, String? closeReason]) async {}
+
+  @override
+  Future<void> get done => Completer<void>().future;
 }
