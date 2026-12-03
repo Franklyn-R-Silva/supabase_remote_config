@@ -1,6 +1,7 @@
 /// Remote Config and feature flags for Flutter on Supabase.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -40,6 +41,7 @@ class RemoteConfig {
     this._defaults,
     this._appVersion,
     this._minimumFetchInterval,
+    this._fetchTimeout,
     this._prefs,
     this._active,
   );
@@ -50,10 +52,12 @@ class RemoteConfig {
   final Map<String, Object?> _defaults;
   final String _appVersion;
   final Duration _minimumFetchInterval;
+  final Duration _fetchTimeout;
   final SharedPreferences _prefs;
   Map<String, Object?> _active;
   Map<String, Object?>? _fetched;
   DateTime? _lastFetch;
+  Future<void>? _inFlight;
 
   /// Loads the values activated last time from disk, so the app starts
   /// offline with them, and returns without touching the network.
@@ -61,19 +65,26 @@ class RemoteConfig {
   /// [appVersion] is sent to `remote_config_fetch` with the platform and the
   /// device locale. [fetch] does nothing while the last successful fetch is
   /// younger than [minimumFetchInterval]; the first fetch after launch always
-  /// goes out.
+  /// goes out. A fetch that takes longer than [fetchTimeout] fails.
+  ///
+  /// Calls `WidgetsFlutterBinding.ensureInitialized()`, so it can run before
+  /// `runApp`.
   static Future<RemoteConfig> initialize(
     SupabaseClient client, {
     required String appVersion,
     Map<String, Object?> defaults = const {},
     Duration minimumFetchInterval = const Duration(hours: 1),
+    Duration fetchTimeout = const Duration(seconds: 60),
   }) async {
+    // The cache and the device locale need it, also where no channel does.
+    WidgetsFlutterBinding.ensureInitialized();
     final prefs = await SharedPreferences.getInstance();
     return RemoteConfig._(
       client,
       defaults,
       appVersion,
       minimumFetchInterval,
+      fetchTimeout,
       prefs,
       _decode(prefs.getString(_cacheKey)) ?? {},
     );
@@ -91,26 +102,46 @@ class RemoteConfig {
 
   /// Fetches the values for this device without activating them.
   ///
-  /// Throws what the call threw (a `PostgrestException`, a network error, or
-  /// a [FormatException] when the response is not `{"values": {...}}`). The
-  /// active values never change here, so catching the error is enough.
-  Future<void> fetch() async {
+  /// Does nothing while the last successful fetch is younger than the
+  /// `minimumFetchInterval`. A call made while another is in flight shares
+  /// its request.
+  ///
+  /// Throws when the fetch fails:
+  ///
+  /// * a `PostgrestException` when the database rejects the call, for
+  ///   example when `remote_config_fetch` does not exist;
+  /// * a network error, such as `ClientException` or `SocketException`;
+  /// * an `AuthException` when the session has expired and cannot be
+  ///   refreshed, for example offline;
+  /// * a [TimeoutException] when the call takes longer than `fetchTimeout`;
+  /// * a [FormatException] when the response is not `{"values": {...}}`.
+  ///
+  /// The active values never change here, and a failed fetch keeps nothing,
+  /// so catching the error is enough.
+  Future<void> fetch() =>
+      _inFlight ??= _fetch().whenComplete(() => _inFlight = null);
+
+  Future<void> _fetch() async {
     final last = _lastFetch;
     if (last != null &&
         DateTime.now().difference(last) < _minimumFetchInterval) {
       return;
     }
-    final response = await _client.rpc(
-      'remote_config_fetch',
-      params: {
-        'p_context': {
-          'platform': kIsWeb ? 'web' : defaultTargetPlatform.name.toLowerCase(),
-          'app_version': _appVersion,
-          'locale': WidgetsBinding.instance.platformDispatcher.locale
-              .toLanguageTag(),
-        },
-      },
-    );
+    final response = await _client
+        .rpc(
+          'remote_config_fetch',
+          params: {
+            'p_context': {
+              'platform': kIsWeb
+                  ? 'web'
+                  : defaultTargetPlatform.name.toLowerCase(),
+              'app_version': _appVersion,
+              'locale': WidgetsBinding.instance.platformDispatcher.locale
+                  .toLanguageTag(),
+            },
+          },
+        )
+        .timeout(_fetchTimeout);
     // Keys beside `values` are metadata, never parameters.
     _fetched = switch (response) {
       {'values': final Map<String, Object?> values} => values,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -14,13 +15,13 @@ void main() {
   binding.platformDispatcher.localeTestValue = const Locale('pt', 'BR');
 
   final requests = <http.Request>[];
-  late http.Response Function() respond;
+  late FutureOr<http.Response> Function() respond;
   final client = SupabaseClient(
     'https://project.supabase.co',
     'anon-key',
     httpClient: MockClient((request) async {
       requests.add(request);
-      final response = respond();
+      final response = await respond();
       // postgrest reads response.request, which a bare Response lacks.
       return http.Response(
         response.body,
@@ -44,11 +45,13 @@ void main() {
   Future<RemoteConfig> init({
     Map<String, Object?> defaults = const {},
     Duration interval = Duration.zero,
+    Duration timeout = const Duration(seconds: 60),
   }) => RemoteConfig.initialize(
     client,
     appVersion: '1.2.3',
     defaults: defaults,
     minimumFetchInterval: interval,
+    fetchTimeout: timeout,
   );
 
   setUp(() {
@@ -194,6 +197,38 @@ void main() {
     await config.fetch();
 
     expect(requests, hasLength(2), reason: 'a failed fetch does not count');
+  });
+
+  test('overlapping fetches share one request', () async {
+    final reply = Completer<http.Response>();
+    respond = () => reply.future;
+    final config = await init();
+
+    final first = config.fetch();
+    final second = config.fetch();
+    reply.complete(values({'s': 'remote'}));
+    await Future.wait([first, second]);
+
+    expect(requests, hasLength(1));
+  });
+
+  test('a fetch slower than fetchTimeout throws and keeps nothing', () async {
+    final reply = Completer<http.Response>();
+    respond = () => reply.future;
+    final config = await init(
+      defaults: {'s': 'default'},
+      timeout: const Duration(milliseconds: 10),
+    );
+
+    await expectLater(
+      config.fetchAndActivate(),
+      throwsA(isA<TimeoutException>()),
+    );
+    reply.complete(values({'s': 'late'}));
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+
+    expect(await config.activate(), isFalse);
+    expect(config.getString('s'), 'default');
   });
 
   test('a new instance starts with the cached active values', () async {
