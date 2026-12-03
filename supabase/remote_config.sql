@@ -245,9 +245,16 @@ create table if not exists public.remote_config_exposures (
   -- The signed-in user, else the install id.
   unit          text not null,
   seen_on       date not null default (now() at time zone 'UTC')::date,
-  seen_at       timestamptz not null default now(),
-  unique (parameter_key, value, unit, seen_on)
+  seen_at       timestamptz not null default now()
 );
+
+-- Once per unit, value and day. The md5 of the value, not the value: a btree
+-- entry cannot hold more than about 2.7 KB, which a json value can. Installs
+-- from before this have the key as a constraint on the value itself.
+alter table public.remote_config_exposures
+  drop constraint if exists remote_config_exposures_parameter_key_value_unit_seen_on_key;
+create unique index if not exists remote_config_exposures_once_idx
+  on public.remote_config_exposures (parameter_key, md5(value::text), unit, seen_on);
 
 alter table public.remote_config_exposures enable row level security;
 -- Apps write through remote_config_log_exposures. service_role reads the
@@ -276,6 +283,8 @@ create index if not exists remote_config_exposures_unit_idx on public.remote_con
 -- are skipped, not refused. More than 50 keys in a call is refused.
 -- shortcut: calls of one unit that run at the same moment can pass the cap
 -- together, by at most 50 rows each; there is no lock to take them in turn.
+-- The same for 1 and 1.0: the filter below sees them as one value, the unique
+-- index (on the text) does not, so only two calls that race can log both.
 create or replace function public.remote_config_log_exposures(p_exposures jsonb, p_install_id text default null)
 returns void
 language plpgsql

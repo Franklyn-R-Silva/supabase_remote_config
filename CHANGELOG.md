@@ -12,6 +12,7 @@
 - History is written with the time zone UTC, so `remote_config_rollback` matches the copies of a recorded table with a `timestamptz` column whatever the time zone of the sessions that changed it; it used to restore a wrong row or fail (#70).
 - `service_role` has no EXECUTE on `remote_config_rule_matches`, `remote_config_user_id`, `remote_config_record_history` and `remote_config_notify_changed` in a project with the older default grants either, as in a project without them (#72).
 - The example answer of `remote_config_fetch` in the header of `supabase/remote_config.sql` lists the keys in the order the database prints them (#73).
+- `remote_config_log_exposures` logs a `json` experiment value of any size. A value over about 2.7 KB did not fit the unique key of `remote_config_exposures` and made the call, and the whole batch, raise; the key is now a unique index on the md5 of the value, with no column changed, and the script moves a 0.1.0 install to it (#75).
 
 ## 0.1.0
 

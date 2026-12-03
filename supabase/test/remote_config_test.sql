@@ -1314,6 +1314,36 @@ begin
 end
 $$;
 
+\echo '== a json value over 2.7 KB is logged, alone and in a batch, once a day'
+do $$
+declare
+  -- 3.2 KB of hex does not compress, so it cannot fit a btree entry.
+  v_big jsonb := jsonb_build_object('blob', (select string_agg(md5(i::text), '') from generate_series(1, 100) i));
+begin
+  insert into public.remote_config_parameters (key, value_type, default_value, experiment)
+    values ('exp_big', 'json', v_big, true);
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures(jsonb_build_object('exp_big', v_big), 'big-1');
+  perform public.remote_config_log_exposures(jsonb_build_object('exp_big', v_big, 'exp_b', 'control'), 'big-2');
+  -- Again: still one row of each.
+  perform public.remote_config_log_exposures(jsonb_build_object('exp_big', v_big), 'big-1');
+  perform public.remote_config_log_exposures(jsonb_build_object('exp_big', v_big, 'exp_b', 'control'), 'big-2');
+  -- 0 and 0.0 are one value, as jsonb sees it, and the filter keeps it one row.
+  perform public.remote_config_log_exposures('{"Exp_c": 0}', 'num-1');
+  perform public.remote_config_log_exposures('{"Exp_c": 0.0}', 'num-1');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures where unit = 'big-1' and parameter_key = 'exp_big') = 1,
+         'the big value alone is logged, once';
+  assert (select array_agg(parameter_key order by parameter_key) from public.remote_config_exposures where unit = 'big-2')
+           = array['exp_b', 'exp_big'],
+         'in a batch with a small one, both are logged';
+  assert (select count(*) from public.remote_config_exposures where unit = 'big-2' and value = v_big) = 1, 'it is the value';
+  assert (select count(*) from public.remote_config_exposures where unit = 'num-1') = 1, '0 then 0.0 is one row';
+  delete from public.remote_config_exposures where unit in ('big-1', 'big-2', 'num-1');
+  delete from public.remote_config_parameters where key = 'exp_big';
+end
+$$;
+
 \echo '== prune_exposures deletes the exposures older than exposures_keep_days, for service_role'
 do $$
 declare
@@ -2102,17 +2132,48 @@ create function test.footprint() returns jsonb language sql as $$
     'functions', (select jsonb_object_agg(p.oid::regprocedure::text, p.proacl::text) from pg_proc p
                    where p.pronamespace = 'public'::regnamespace and p.proname like 'remote\_config\_%'),
     'relations', (select jsonb_object_agg(c.relname, c.relacl::text) from pg_class c
-                   where c.relnamespace = 'public'::regnamespace and c.relname like 'remote\_config\_%'),
+                   where c.relnamespace = 'public'::regnamespace and c.relname like 'remote\_config\_%'
+                     and c.relkind in ('r', 'v', 'S')),
     'triggers', (select jsonb_agg(t.tgrelid::regclass::text || '.' || t.tgname order by t.tgrelid::regclass::text, t.tgname)
                    from pg_trigger t where not t.tgisinternal and t.tgrelid::regclass::text like 'remote\_config\_%'),
     'fetch', public.remote_config_fetch('{"platform": "android", "install_id": "i1"}'))
 $$;
+-- With the exposures key as 0.1.0 had it, a unique constraint on the value
+-- itself, and rows in the table.
+drop index public.remote_config_exposures_once_idx;
+alter table public.remote_config_exposures
+  add constraint remote_config_exposures_parameter_key_value_unit_seen_on_key unique (parameter_key, value, unit, seen_on);
+insert into public.remote_config_parameters (key, value_type, default_value, experiment) values ('mig', 'string', '"a"', true);
+insert into public.remote_config_exposures (parameter_key, value, unit) values
+  ('mig', '"a"', 'mig-1'), ('mig', '"a"', 'mig-2'), ('gone', '1', 'mig-1');
 select set_config('test.footprint', test.footprint()::text, false) as footprint \gset
 \ir ../remote_config.sql
 do $$
+declare
+  v_big jsonb := jsonb_build_object('blob', (select string_agg(md5(i::text), '') from generate_series(1, 100) i));
 begin
   assert test.footprint() = current_setting('test.footprint')::jsonb,
          'the rows, history, privileges, triggers and the answer of fetch are as they were';
+  assert not exists (select from pg_constraint where conname = 'remote_config_exposures_parameter_key_value_unit_seen_on_key'),
+         'the key on the value itself is gone';
+  assert (select count(*) from pg_index where indrelid = 'public.remote_config_exposures'::regclass and indisunique) = 2
+     and exists (select from pg_indexes where indexname = 'remote_config_exposures_once_idx'),
+         'the primary key, and the unique index on the md5 of the value in place of the old key';
+
+  -- The key still holds: what is there is not logged again, a new unit is, and a big value fits.
+  perform test.act_as('anon');
+  perform public.remote_config_log_exposures('{"mig": "a"}', 'mig-1');
+  perform public.remote_config_log_exposures('{"mig": "a"}', 'mig-3');
+  perform test.act_as('postgres');
+  assert (select count(*) from public.remote_config_exposures where parameter_key = 'mig') = 3,
+         'mig-1 once, mig-2 once, and mig-3 once';
+  insert into public.remote_config_exposures (parameter_key, value, unit) values ('big', v_big, 'mig-1');
+  insert into public.remote_config_exposures (parameter_key, value, unit) values ('big', v_big, 'mig-1') on conflict do nothing;
+  assert (select count(*) from public.remote_config_exposures where parameter_key = 'big') = 1, 'a big value, once';
+  perform test.expect_error(format('insert into public.remote_config_exposures (parameter_key, value, unit) values (%L, %L, %L)',
+                                   'mig', '"a"', 'mig-2'), '23505');
+  delete from public.remote_config_exposures where unit like 'mig-%' or parameter_key = 'big';
+  delete from public.remote_config_parameters where key = 'mig';
 end
 $$;
 
