@@ -9,6 +9,8 @@ topics:
   - supabase
   - remote-config
   - feature-flags
+  - configuration
+  - offline
 
 environment:
   sdk: ^3.9.0
