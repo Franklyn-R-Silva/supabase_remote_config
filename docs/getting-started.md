@@ -23,7 +23,7 @@ running it again creates what is missing, replaces the functions and keeps
 your rows.
 
 Take the file from the release you installed: in the link and the command
-below, replace `main` with its tag, such as `v0.1.0`.
+below, replace `main` with its tag, such as `v0.1.1`.
 
 **In the SQL editor.** Open the SQL editor in Supabase Studio, paste the whole
 file and run it.
