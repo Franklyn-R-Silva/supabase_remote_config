@@ -1415,6 +1415,21 @@ begin
 end
 $$;
 
+\echo '== a bulk change updates the version row once, not once per row'
+begin;
+do $$
+declare
+  -- Counts earlier transactions of the session too, so compare.
+  v_before bigint := pg_stat_get_xact_tuples_updated('public.remote_config_settings'::regclass);
+begin
+  insert into public.remote_config_user_lists select 'bulk', gen_random_uuid() from generate_series(1, 50);
+  assert pg_stat_get_xact_tuples_updated('public.remote_config_settings'::regclass) - v_before = 1, 'one update of the version row';
+  assert (select count(*) from public.remote_config_history h join public.remote_config_settings s on h.version = s.version) = 50,
+         'every row is in the history, under the new version';
+end
+$$;
+rollback;
+
 \echo '== updates and deletes, one version each; an update that changes nothing is none'
 select test.mark('a') \gset
 update public.remote_config_parameters set default_value = '"a2"', description = 'd' where key = 'h_param';

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+The SQL fix needs `supabase/remote_config.sql` run again on each project; it keeps your rows, version and history.
+
+- Changing many config rows in one statement, such as importing a user list, no longer takes quadratic time: 4,000 rows took over 15 seconds, enough to hit a statement timeout, and now take about 0.2.
+- `minimumFetchInterval` counts the time an Android device sleeps. It used to stand still then, so an app resumed hours later could skip the fetch.
+- Live updates: a change signal that comes while a fetch is in flight fetches again after it. That fetch may have read the values before the change, and the change was then missed until the next signal or resume.
+- After `activate()` drops the values of a user who signed out, `fetch()` goes out if the same user signs in again, also inside `minimumFetchInterval`. They used to stay on the old values until it passed.
+
 ## 0.1.1
 
 The SQL fixes need `supabase/remote_config.sql` from `v0.1.1` run again on each project; it keeps your rows, version and history.

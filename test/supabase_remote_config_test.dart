@@ -403,6 +403,22 @@ void main() {
     );
   });
 
+  test('values dropped at a sign-out are fetched again for that user, inside '
+      'the interval', () async {
+    final authed = newClient();
+    addTearDown(authed.dispose);
+    await signIn(authed, 'user-a');
+    final config = await init(on: authed, interval: const Duration(hours: 1));
+    respond = () => values({'beta': true});
+    await config.fetch();
+
+    await authed.auth.signOut(scope: SignOutScope.local);
+    expect(await config.activate(), isFalse, reason: 'user-a\'s values');
+    await signIn(authed, 'user-a');
+    expect(await config.fetchAndActivate(), isTrue);
+    expect(config.getBool('beta'), isTrue);
+  });
+
   test('a fetch that ends after a sign-in fetches for the new user', () async {
     final authed = newClient();
     addTearDown(authed.dispose);
@@ -968,7 +984,8 @@ void main() {
       });
     });
 
-    test('a signal shares a fetch already in flight', () async {
+    test('a signal fetches again after a fetch already in flight, which may '
+        'have read the values before the change', () async {
       final config = await primed(
         {'s': 'old'},
         {'s': 'new'},
@@ -987,8 +1004,10 @@ void main() {
         async.elapse(const Duration(seconds: 5));
         expect(requests, hasLength(1));
 
-        reply.complete(values({'s': 'new'}));
+        respond = () => values({'s': 'new'});
+        reply.complete(values({'s': 'old'}));
         async.flushMicrotasks();
+        expect(requests, hasLength(2));
         expect(updates, [
           {'s'},
         ]);

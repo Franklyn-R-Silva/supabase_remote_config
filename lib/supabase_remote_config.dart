@@ -76,8 +76,8 @@ class RemoteConfig {
   // logged once per user; and the reads waiting to be sent.
   final _exposed = <String, String>{};
   final _pending = <String, Object?>{};
-  // Monotonic, so a device clock set back cannot stop fetches.
-  Stopwatch? _sinceFetch;
+  // Not a Stopwatch: on Android it stands still while the device sleeps.
+  DateTime? _fetchedAt;
   // Whose values the last successful fetch returned.
   String? _lastUser;
   Future<void>? _inFlight;
@@ -228,12 +228,11 @@ class RemoteConfig {
 
   Future<void> _fetch({required bool force}) async {
     final user = _userOf(_client);
-    final since = _sinceFetch;
-    if (!force &&
-        since != null &&
-        user == _lastUser &&
-        since.elapsed < _minimumFetchInterval) {
-      return;
+    final fetchedAt = _fetchedAt;
+    if (!force && fetchedAt != null && user == _lastUser) {
+      final age = DateTime.now().difference(fetchedAt);
+      // Negative: the device clock was set back, so the age is unknown.
+      if (!age.isNegative && age < _minimumFetchInterval) return;
     }
     final response = await _client
         .rpc(
@@ -276,7 +275,7 @@ class RemoteConfig {
       _ => null,
     };
     _lastUser = user;
-    _sinceFetch = Stopwatch()..start();
+    _fetchedAt = DateTime.now();
     _scheduleNextChange();
   }
 
@@ -310,9 +309,11 @@ class RemoteConfig {
     final fetched = _fetched;
     final experiments = _fetchedExperiments;
     _fetched = _fetchedExperiments = null;
-    if (fetched == null ||
-        experiments == null ||
-        _lastUser != _userOf(_client)) {
+    if (fetched == null || experiments == null) return false;
+    if (_lastUser != _userOf(_client)) {
+      // Dropped, so the interval must not hold back the next fetch of the
+      // user they were for.
+      _fetchedAt = null;
       return false;
     }
     final changed = jsonEncode(fetched) != jsonEncode(_active);
@@ -436,6 +437,12 @@ class RemoteConfig {
   }
 
   Future<void> _refetch() async {
+    try {
+      // A fetch already in flight may have read the values before the change.
+      await _inFlight;
+    } catch (_) {
+      // Its caller has the error.
+    }
     try {
       await _fetchShared(force: true);
     } catch (_) {

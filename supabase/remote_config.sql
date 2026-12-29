@@ -731,17 +731,23 @@ begin
     return null;
   end if;
 
-  -- The first change of a transaction makes the next version, the others
-  -- share it. The statement trigger holds this row's lock already.
+  -- The first change of a transaction makes the next version and prunes, the
+  -- others share it. The statement trigger holds this row's lock already. Not
+  -- an update per changed row: each leaves a dead copy of the settings row that
+  -- the next one reads past, so a bulk insert would take quadratic time.
   update public.remote_config_settings
-     set version = version + case when version_txid = txid_current() then 0 else 1 end,
-         version_txid = txid_current()
+     set version = version + 1, version_txid = txid_current()
+   where version_txid is distinct from txid_current()
   returning version into v_version;
+  if found then
+    perform public.remote_config_prune_history();
+  else
+    select version into v_version from public.remote_config_settings;
+  end if;
 
   insert into public.remote_config_history (version, table_name, operation, old_row, new_row, changed_by)
   values (v_version, tg_table_name, tg_op, to_jsonb(old), to_jsonb(new),
           coalesce(public.remote_config_user_id(), nullif(current_setting('role'), 'none'), session_user));
-  perform public.remote_config_prune_history();
   return null;
 end;
 $$;
