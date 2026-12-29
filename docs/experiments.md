@@ -56,8 +56,8 @@ experiments, the most the server takes. So:
   nothing.
 - Reading is what counts, not fetching: a user who never gets to the screen is
   not an exposure.
-- The call never fails a read, and a failed call is not retried: the next new
-  value, or the next launch, logs again.
+- The call never fails a read. After a failed call, for example offline, the
+  first read after the next fetch that succeeds logs the value again.
 - `FakeRemoteConfig` logs nothing.
 
 The server keeps one row per user, value and day. The user is the signed-in

@@ -735,6 +735,52 @@ void main() {
       expect(exposures(), hasLength(2));
     });
 
+    test(
+      'a value whose log failed is logged when read after the next fetch',
+      () async {
+        serve({'ab': 'one'}, ['ab'], logFails: true);
+        final config = await init();
+        await config.fetchAndActivate();
+        config.getString('ab');
+        await pumpEventQueue();
+        config.getString('ab');
+        await pumpEventQueue();
+        expect(exposures(), hasLength(1), reason: 'not on every read');
+
+        serve({'ab': 'one'}, ['ab']);
+        await config.fetchAndActivate();
+        config.getString('ab');
+        await pumpEventQueue();
+        expect(exposures(), hasLength(2));
+
+        await config.fetchAndActivate();
+        config.getString('ab');
+        await pumpEventQueue();
+        expect(exposures(), hasLength(2), reason: 'logged, so not again');
+      },
+    );
+
+    test('calls left when another user signs in are not sent', () async {
+      final live = newClient();
+      addTearDown(live.dispose);
+      await signIn(live, 'ana');
+      final keys = [for (var i = 0; i < 60; i++) 'key$i'];
+      serve({for (final key in keys) key: 'v'}, keys);
+      final config = await init(on: live);
+      await config.fetchAndActivate();
+      final reply = Completer<http.Response>();
+      respond = () => reply.future;
+      keys.forEach(config.getString);
+      await pumpEventQueue();
+      expect(exposures(), hasLength(1));
+
+      await signIn(live, 'bia');
+      respond = () => json(null);
+      reply.complete(json(null));
+      await pumpEventQueue();
+      expect(exposures(), hasLength(1), reason: 'they are what ana saw');
+    });
+
     test('a new instance logs from the cached experiments', () async {
       serve({'ab': 'one'}, ['ab']);
       await (await init()).fetchAndActivate();
@@ -969,6 +1015,25 @@ void main() {
         });
       },
     );
+
+    test('listening again after the last listener left fetches', () async {
+      final config = await primed({'s': 'old'}, {'s': 'new'}, answer: true);
+      final updates = <Set<String>>[];
+
+      fakeAsync((async) {
+        config.onConfigUpdated.listen((_) {}).cancel();
+        async.elapse(const Duration(seconds: 10));
+        expect(requests, isEmpty);
+
+        final sub = config.onConfigUpdated.listen(updates.add);
+        async.elapse(const Duration(seconds: 10));
+        expect(requests, hasLength(1), reason: 'a signal may have been lost');
+        expect(updates, [
+          {'s'},
+        ]);
+        sub.cancel();
+      });
+    });
 
     test('signals during the wait share one fetch', () async {
       final config = await primed({'s': 'old'}, {'s': 'new'});
