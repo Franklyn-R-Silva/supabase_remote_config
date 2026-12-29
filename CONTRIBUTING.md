@@ -155,7 +155,7 @@ Every PR runs these, and a PR is merged only when they are green:
 | `test (stable)` | the Dart suite on stable Flutter |
 | `test (beta)` | the same on the next Flutter |
 | `min Flutter (3.35.0)` | analyze and the Dart suite on the oldest Flutter `pubspec.yaml` claims |
-| `pana` | pub.dev's scorer; fails on any pub point below the maximum |
+| `pana` | pub.dev's scorer; fails on any lost pub point, except the WASM ones `pointycastle` costs through `supabase` |
 | `dependency review` | fails if the PR adds a package or action with a known vulnerability |
 | `sql` | `tool/test_sql.sh`: the SQL suite on Postgres 17 |
 
