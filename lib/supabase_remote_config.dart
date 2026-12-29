@@ -76,6 +76,8 @@ class RemoteConfig {
   // logged once per user; and the reads waiting to be sent.
   final _exposed = <String, String>{};
   final _pending = <String, Object?>{};
+  // Experiments whose log failed: a read after the next fetch logs them again.
+  final _unlogged = <String>{};
   // Not a Stopwatch: on Android it stands still while the device sleeps.
   DateTime? _fetchedAt;
   // Whose values the last successful fetch returned.
@@ -88,6 +90,8 @@ class RemoteConfig {
   );
   final _random = Random();
   RealtimeChannel? _channel;
+  // Whether the last listener has left before.
+  bool _left = false;
   AppLifecycleListener? _lifecycle;
   Timer? _debounce;
   // When the last fetch said a time window starts or ends, if it did.
@@ -276,6 +280,9 @@ class RemoteConfig {
     };
     _lastUser = user;
     _fetchedAt = DateTime.now();
+    _unlogged
+      ..forEach(_exposed.remove)
+      ..clear();
     _scheduleNextChange();
   }
 
@@ -366,8 +373,8 @@ class RemoteConfig {
   /// regardless of `minimumFetchInterval`. Signals that arrive during the
   /// wait share that one fetch. The same refetch runs when the app is shown
   /// again after being hidden, since a signal may have been missed then, and
-  /// when the channel joins after a join that failed or after a dropped
-  /// connection.
+  /// when the channel joins after a join that failed, after a dropped
+  /// connection or after a time with no listener.
   ///
   /// A time condition changes the values at a set moment with no table
   /// change, so no signal. `remote_config_fetch` also returns the next such
@@ -385,7 +392,8 @@ class RemoteConfig {
   Stream<Set<String>> get onConfigUpdated => _updates.stream;
 
   void _subscribe() {
-    var reported = false;
+    // A signal sent while nobody listened never arrived either.
+    var reported = _left;
     _channel = _client
         .channel(
           'remote_config',
@@ -397,7 +405,7 @@ class RemoteConfig {
           reported = true;
           // A join after any other status (a join that failed, or a
           // connection that dropped) means the channel was down, and a signal
-          // sent meanwhile never arrived. The first join that works is not.
+          // sent meanwhile never arrived. The very first join is not.
           if (before && status == RealtimeSubscribeStatus.subscribed) {
             handleChangeSignal();
           }
@@ -409,6 +417,7 @@ class RemoteConfig {
   }
 
   void _unsubscribe() {
+    _left = true;
     _debounce?.cancel();
     _debounce = null;
     _nextChangeTimer?.cancel();
@@ -473,7 +482,7 @@ class RemoteConfig {
   // a remote value counts: an app that never got one is not in the experiment.
   // Nor does a value fetched for another user: the server takes the user from
   // the request, and would count it for whoever is signed in now.
-  // shortcut: a lost call is not retried, the next new value or launch logs.
+  // A lost call is not sent again by itself: a read after the next fetch is.
   void _expose(String key) {
     if (!_experiments.contains(key) ||
         !_active.containsKey(key) ||
@@ -492,21 +501,21 @@ class RemoteConfig {
   static const _maxExposures = 50;
 
   Future<void> _logExposures() async {
+    final user = _userOf(_client);
     final exposures = _pending.entries.toList();
     _pending.clear();
     for (var i = 0; i < exposures.length; i += _maxExposures) {
+      // The server would count the rest for whoever signed in meanwhile.
+      if (_userOf(_client) != user) return;
+      final batch = Map.fromEntries(exposures.skip(i).take(_maxExposures));
       try {
         await _client.rpc(
           'remote_config_log_exposures',
-          params: {
-            'p_exposures': Map.fromEntries(
-              exposures.skip(i).take(_maxExposures),
-            ),
-            'p_install_id': _installId,
-          },
+          params: {'p_exposures': batch, 'p_install_id': _installId},
         );
       } catch (_) {
         // The app never sees it: a read must not fail for want of a log.
+        _unlogged.addAll(batch.keys);
       }
     }
   }

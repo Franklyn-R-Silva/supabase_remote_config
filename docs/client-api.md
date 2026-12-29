@@ -145,7 +145,8 @@ whatever `minimumFetchInterval` says, when:
   the client waits a random 1 to 5 seconds.
 - The app is shown again after being hidden.
 - The channel joins after a join that failed, or again after the connection
-  dropped, since a signal sent meanwhile never arrived.
+  dropped, or when someone listens again after the last listener left, since
+  a signal sent meanwhile never arrived.
 - A time condition starts or ends. That changes the values with no table
   change, so there is no signal: `remote_config_fetch` also returns
   `next_change_at`, the nearest `after` or `before` still to come (UTC, or

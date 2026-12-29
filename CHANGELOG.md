@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3
+
+Client only: `supabase/remote_config.sql` is the same as in `v0.1.2`.
+
+- Live updates: listening to `onConfigUpdated` again after the last listener left fetches once the channel joins, so a change made while nobody listened is no longer missed (#86).
+- Experiments: a value whose log failed, for example because the app started offline, is logged by the first read after the next successful fetch. It used to wait for a new value or the next launch (#88).
+- Experiments: with more than 50 values to log, the calls still to go out when another user signs in are dropped. They used to be counted for the new user (#89).
+
 ## 0.1.2
 
 The SQL fix needs `supabase/remote_config.sql` from `v0.1.2` run again on each project; it keeps your rows, version and history.
