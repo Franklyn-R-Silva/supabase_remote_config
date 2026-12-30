@@ -42,7 +42,7 @@ core. What it does not have is Firebase's A/B analysis:
 | Where you edit it | The Firebase console | Supabase Studio, SQL or a migration |
 | Conditions resolved on the server | Yes | Yes, in `remote_config_fetch` |
 | Condition on platform | Yes | Yes |
-| Conditions on app version, locale, country, user, date | Yes | Yes, [rules](rules.md#rules), plus lists of users |
+| Conditions on app version, locale, country, user, date | Yes | Yes, [rules](rules.md#rules), plus lists of users and [groups](rules.md#groups) from your own tables |
 | Percentage rollouts | Yes | Yes, with a [stable hash](rules.md#rollouts) |
 | A/B tests | Yes, with Firebase A/B Testing and Google Analytics | Variants are [rollout slices](recipes.md#an-ab-test), exposures are logged and counted per variant, [conversions are joined in SQL](experiments.md#read-the-results) |
 | Live updates | Yes, `onConfigUpdated` | Yes, `onConfigUpdated`, [opt-in](client-api.md#live-updates) |

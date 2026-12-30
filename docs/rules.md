@@ -46,6 +46,7 @@ A rule is a jsonb object with exactly one key:
 | `{"country": {"in": ["BR"]}}` | the region of the device's locale is one of the codes: `pt-BR` is `BR` |
 | `{"user": {"in": ["<uuid>", ...]}}` | the signed-in user is one of these ids |
 | `{"user_list": "beta_testers"}` | the signed-in user is in that list of `remote_config_user_lists` |
+| `{"group": {"in": ["branch:9", "role:manager"]}}` | the signed-in user is in one of these groups, see [Groups](#groups) |
 | `{"signed_in": true}` | someone is signed in, an anonymous sign-in included; `false` matches when nobody is |
 | `{"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}}` | now is at or after `after` and before `before`; leave one out, not both |
 | `{"rollout": {"salt": "new_ui", "percent": 10}}` | the user is in the first 10%, see [Rollouts](#rollouts) |
@@ -87,8 +88,8 @@ The details:
   the table `remote_config_user_lists`, one row per list and user, which has
   no foreign key to `auth.users`: an id that is not a user matches nobody.
   If your users sign in with a third-party provider (Clerk, Auth0, Firebase)
-  their id is not a uuid: `signed_in` and `rollout` work for them, `user` and
-  `user_list` never match, since both hold uuids.
+  their id is not a uuid: `signed_in`, `group` and `rollout` work for them,
+  `user` and `user_list` never match, since both hold uuids.
 
   ```sql
   insert into remote_config_user_lists (list, user_id)
@@ -108,10 +109,65 @@ The details:
 | --- | --- | --- |
 | `platform`, `app_version`, `locale`, `country` | The context the client sends | Yes |
 | `user`, `user_list`, `signed_in` | The JWT of the request, never the context | No |
+| `group` | Your function, called with the id in the JWT | No |
 | `time` | The database clock | No |
 | `rollout` | The JWT for a signed-in user, else the context's `install_id` | Only when signed out |
 
 See the [Security model](security.md).
+
+## Groups
+
+A `group` rule targets a role, a branch, a tenant or a plan that already lives
+in your own tables, with no copy to keep in sync. The SQL file creates
+`remote_config_user_groups`, which takes a user's id and returns the names of
+their groups. It returns none until you replace it with one that reads your
+tables:
+
+```sql
+create or replace function public.remote_config_user_groups(p_user_id text)
+returns text[]
+language sql
+stable
+set search_path = ''
+as $$
+  select coalesce(array_agg('role:' || m.role) || array_agg('branch:' || m.branch_id), '{}')
+    from public.members m
+   where m.user_id::text = p_user_id
+$$;
+
+select remote_config_user_groups('<user id>');
+-- {role:manager,branch:9}
+```
+
+- **Names** are free text (`plan:pro`, `tenant:acme`) and case is ignored.
+  The rule matches a user in at least one of its groups; for a user in both of
+  two groups, put two `group` rules in an `all`.
+- **Several rows per user.** The function above puts the roles and branches of
+  all of a user's rows in one list, so staff in branch 9 who manage branch 10
+  match both `branch:9` and `role:manager`. When the pair matters, return it as
+  one more name, `array_agg('branch:' || m.branch_id || ':' || m.role)`, and
+  test `branch:9:manager`.
+- **The function** keeps its name, its argument and its return type. The id is
+  text, the `sub` of the JWT, so it also works with third-party sign-ins. With
+  an empty `search_path`, write the schema of each table. Running the SQL file
+  again keeps your version.
+- **Signed out**, the rule never matches and the function is not called.
+- **An error in it** is a rule that does not match and a warning in the
+  Postgres log. The fetch still answers. A statement timeout is the exception:
+  it cancels the whole fetch.
+- **Cost.** It runs once for each `group` test in your conditions, on every
+  fetch, so index what it looks the user up by. For the function above that is
+  the expression, because a plain index on a `uuid` column is not used:
+  `create index on public.members ((user_id::text));`.
+- **Live updates.** A change in your tables is not a config change: it makes no
+  new version and sends no signal, so devices see it on their next fetch. If
+  the apps that [listen](client-api.md#live-updates) need it at once, send the
+  signal from a `security definer` trigger function on your table, knowing
+  that it makes every one of them fetch:
+  `perform realtime.send('{}', 'changed', 'remote_config', true);`.
+
+What the function can read is in the [Security model](security.md). A worked
+setup is in [Recipes](recipes.md#a-pilot-in-one-branch).
 
 ## Rollouts
 

@@ -9,6 +9,7 @@ pick another. The names and keys are yours to change.
 
 - [A kill switch](#a-kill-switch)
 - [A gradual rollout](#a-gradual-rollout)
+- [A pilot in one branch](#a-pilot-in-one-branch)
 - [Maintenance mode](#maintenance-mode)
 - [An A/B test](#an-ab-test)
 
@@ -97,6 +98,57 @@ config.getBool('new_home'); // defaults: {'new_home': false}
 ```
 
 Keep the same `salt` for the whole rollout, and use another for the next one.
+
+## A pilot in one branch
+
+Try the new checkout with the managers of one branch, then with the whole
+branch, before turning it on everywhere. Who works where is already in the
+app's own table, here `members (user_id, role, branch_id)`, and a
+[`group` rule](rules.md#groups) reads it through a function you write once.
+This one is for one row per user; if someone can work in two branches,
+[return the pair](rules.md#groups) and test `branch:9:manager` instead:
+
+```sql
+create or replace function public.remote_config_user_groups(p_user_id text)
+returns text[]
+language sql
+stable
+set search_path = ''
+as $$
+  select coalesce(array_agg('role:' || m.role) || array_agg('branch:' || m.branch_id), '{}')
+    from public.members m
+   where m.user_id::text = p_user_id
+$$;
+
+-- The function runs on every fetch: index the expression it filters by.
+create index on public.members ((user_id::text));
+
+insert into remote_config_parameters (key, value_type, default_value)
+values ('new_checkout', 'boolean', 'false');
+
+insert into remote_config_conditions (name, priority, rule)
+values ('new_checkout_pilot', 35,
+        '{"all": [{"group": {"in": ["branch:9"]}}, {"group": {"in": ["role:manager"]}}]}');
+
+insert into remote_config_conditional_values (parameter_key, condition_name, value_type, value)
+values ('new_checkout', 'new_checkout_pilot', 'boolean', 'true');
+
+-- The whole branch:
+update remote_config_conditions
+   set rule = '{"group": {"in": ["branch:9"]}}'
+ where name = 'new_checkout_pilot';
+
+-- Done: everyone gets it.
+update remote_config_parameters set default_value = 'true' where key = 'new_checkout';
+delete from remote_config_conditions where name = 'new_checkout_pilot';
+```
+
+```dart
+config.getBool('new_checkout'); // defaults: {'new_checkout': false}
+```
+
+Someone who joins or leaves the branch gets the other value on their next
+fetch. No list has to be updated.
 
 ## Maintenance mode
 

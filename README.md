@@ -45,9 +45,9 @@ keeps the getter names.
   `remote_config_fetch(context)`, and gets back only its own values. The rules
   never reach the device.
 - **Conditions with priorities** — on platform, app version, locale, country,
-  signed-in user, user list and date, combined with `all` and `any`. A rule the
-  database does not understand is refused when you save it, and never matches
-  instead of matching every device.
+  signed-in user, user list, group and date, combined with `all` and `any`. A
+  rule the database does not understand is refused when you save it, and never
+  matches instead of matching every device.
 - **Percentage rollouts** — a stable hash of the user, so raising 10% to 25%
   keeps everyone who was already in.
 - **A/B experiments** — variants are rollout slices of the same users, and the
@@ -185,6 +185,7 @@ select remote_config_fetch('{"platform": "ios"}');
 | `{"country": {"in": ["BR"]}}` | The region of the device's locale is one of the codes |
 | `{"user": {"in": ["<uuid>"]}}` | The signed-in user is one of these ids |
 | `{"user_list": "beta_testers"}` | The signed-in user is in that list |
+| `{"group": {"in": ["role:manager"]}}` | The signed-in user is in one of these groups, which a function of yours reads from your own tables |
 | `{"signed_in": true}` | Someone is signed in (`false`: nobody is) |
 | `{"time": {"after": "...", "before": "..."}}` | Now, on the database clock, is in the window |
 | `{"rollout": {"salt": "new_ui", "percent": 10}}` | The user is in a stable 10% of users |
@@ -196,7 +197,7 @@ also keeps every value to its parameter's type (`string`, `number`, `boolean`
 or `json`), so a typo is caught when you save it, not on the device.
 → [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md) ·
 [Recipes](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/recipes.md):
-a kill switch, a gradual rollout, maintenance mode and an A/B test.
+a kill switch, a gradual rollout, a pilot in one branch, maintenance mode and an A/B test.
 
 ## Configuration
 
@@ -239,7 +240,7 @@ values.
 |---|---|
 | [Getting started](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/getting-started.md) | Installing, running the SQL in the SQL editor or as a migration, the first parameter |
 | [Parameters, conditions and rules](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/rules.md) | Value types, conditions and priorities, every rule, rollouts, how a value is chosen |
-| [Recipes](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/recipes.md) | A kill switch, a gradual rollout, maintenance mode and an A/B test, as SQL and Dart to copy |
+| [Recipes](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/recipes.md) | A kill switch, a gradual rollout, a pilot in one branch, maintenance mode and an A/B test, as SQL and Dart to copy |
 | [The client API](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/client-api.md) | `initialize`, the getters, `getSource`, fetch and activate, when to fetch, the interval, live updates, testing |
 | [A/B experiments](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/experiments.md) | Variants as rollout slices, exposure logging, results per variant, retention |
 | [History and rollback](https://github.com/Franklyn-R-Silva/supabase_remote_config/blob/main/docs/history-and-rollback.md) | Who changed what, `remote_config_rollback`, `history_keep`, what is not recorded |

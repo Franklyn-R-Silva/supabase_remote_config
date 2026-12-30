@@ -8,8 +8,8 @@
 - The cache belongs to one Supabase project and one signed-in user. Values
   cached for another project (a debug environment switcher, white-label
   builds) or another user are never shown. That matters because the rules
-  `user`, `user_list`, `signed_in` and `rollout` read the signed-in user, so
-  two users can get different values. After a sign-in or sign-out, `fetch()`
+  `user`, `user_list`, `group`, `signed_in` and `rollout` read the signed-in
+  user, so two users can get different values. After a sign-in or sign-out, `fetch()`
   goes out even inside `minimumFetchInterval`, and values fetched for the
   previous user are dropped by `activate()`.
 - Storage errors never escape. If the store cannot be read, `initialize`

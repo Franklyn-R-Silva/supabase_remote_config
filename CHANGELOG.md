@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+The new rule needs `supabase/remote_config.sql` run again on each project; it keeps your rows, version and history.
+
+- Conditions by group: `{"group": {"in": ["branch:9"]}}` matches a role, a branch, a tenant or a plan that lives in the app's own tables. `remote_config_user_groups(user_id)`, a function you replace with your own, says which groups the signed-in user is in, ids of third-party sign-ins included (#93).
+
 ## 0.1.3
 
 Client only: `supabase/remote_config.sql` is the same as in `v0.1.2`.
