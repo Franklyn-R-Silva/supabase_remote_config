@@ -60,6 +60,7 @@ What the file creates:
 | `remote_config_user_lists` | One row per list and user, for the `user_list` rule. |
 | `remote_config_settings`, `remote_config_history` | The config version, how much history to keep, and every change to the tables above. See [History and rollback](history-and-rollback.md). |
 | `remote_config_rule_matches(rule, context)` | Evaluates one rule. Only the database can call it. |
+| `remote_config_user_groups(user_id)` | The groups of a user, for the `group` rule. Yours to replace: see [Groups](rules.md#groups). Only the database can call it. |
 | `remote_config_rollback(version)`, `remote_config_prune_history()` | Restore an earlier version, and trim the history. `service_role` only. |
 | `remote_config_exposures`, `remote_config_experiment_results` | Which user or install saw which value of an experiment, and a view that counts them. `service_role` only. See [Experiments](experiments.md). |
 | `remote_config_prune_exposures()` | Deletes old exposures. `service_role` only. |

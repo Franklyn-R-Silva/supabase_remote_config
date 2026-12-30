@@ -277,8 +277,9 @@ begin
   delete from public.remote_config_history where changed_by = 'legacy';
 
   assert (select count(*) from pg_proc
-           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 12,
-         'twelve functions, no duplicates';
+           where pronamespace = 'public'::regnamespace and proname like 'remote\_config\_%') = 13,
+         'thirteen functions, no duplicates';
+  assert public.remote_config_user_groups('anyone') = '{}', 'no groups until the app says so';
   assert (select count(*) from cron.job) = 1 and exists (select from cron.job
            where jobname = 'remote_config_prune_exposures' and command = 'select public.remote_config_prune_exposures()'),
          'one daily job, however often the script runs';
@@ -739,6 +740,84 @@ end
 $$;
 delete from public.remote_config_user_lists;
 
+\echo '== group: what the app''s remote_config_user_groups says of the signed-in user, never the context'
+create table test.members (user_id text, role text, branch_id integer);
+insert into test.members values
+  ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'Manager', 9),
+  ('user_2abc', 'staff', 9),
+  ('user_2abc', null, 10);
+-- Left in place: the section that runs the script again checks that it stays.
+create or replace function public.remote_config_user_groups(p_user_id text) returns text[]
+  language sql stable set search_path = '' as $$
+  select coalesce(array_agg('role:' || m.role) || array_agg('branch:' || m.branch_id), '{}')
+    from test.members m
+   where m.user_id = p_user_id
+$$;
+do $$
+begin
+  perform test.jwt('{"sub": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}');
+  call test.rules($j$[
+    [{"group": {"in": ["branch:9"]}}, {}, true],
+    [{"group": {"in": ["branch:1", "branch:9"]}}, null, true],
+    [{"group": {"in": ["ROLE:manager"]}}, {}, true],
+    [{"group": {"in": ["branch:10"]}}, {"group": "branch:10", "groups": ["branch:10"], "sub": "user_2abc"}, false],
+    [{"group": {"in": ["branch"]}}, {}, false],
+    [{"group": {"in": []}}, {}, false],
+    [{"all": [{"group": {"in": ["branch:9"]}}, {"group": {"in": ["role:manager"]}}]}, {}, true],
+    [{"all": [{"group": {"in": ["branch:9"]}}, {"group": {"in": ["role:staff"]}}]}, {}, false],
+    [{"any": [{"group": {"in": ["branch:1"]}}, {"group": {"in": ["role:manager"]}}]}, {}, true],
+    [{"group": "branch:9"}, {}, false],
+    [{"group": {"in": ["branch:9", 1]}}, {}, false]
+  ]$j$);
+
+  -- An id that is not a uuid, in two branches and with a null among its groups.
+  perform test.jwt('{"sub": "user_2abc"}');
+  call test.rules($j$[
+    [{"group": {"in": ["branch:10"]}}, {}, true],
+    [{"group": {"in": ["role:staff"]}}, {}, true],
+    [{"group": {"in": ["role:manager"]}}, {}, false]
+  ]$j$);
+
+  perform test.jwt('{"sub": "nobody"}');
+  call test.rules('[[{"group": {"in": ["branch:9", "role:staff"]}}, {}, false]]');
+end
+$$;
+
+\echo '== group: signed out never matches, and an error in the function is a miss, not a failed fetch (the warnings below are expected)'
+begin;
+insert into public.remote_config_conditions (name, priority, rule) values ('in_branch', 90, '{"group": {"in": ["branch:9"]}}');
+insert into public.remote_config_conditional_values (parameter_key, condition_name, value_type, value) values
+  ('welcome_text', 'in_branch', 'string', '"Hello, branch 9"');
+do $$
+begin
+  -- As the apps are: the caller can read neither the function nor its table.
+  perform test.jwt('{"sub": "user_2abc", "role": "authenticated"}');
+  perform test.act_as('authenticated');
+  assert public.remote_config_fetch('{"platform": "ios"}') -> 'values' ->> 'welcome_text' = 'Hello, branch 9', 'in the branch';
+  perform test.act_as('postgres');
+
+  alter table test.members rename column branch_id to store_id;
+  perform test.act_as('authenticated');
+  assert public.remote_config_fetch('{"platform": "ios"}') -> 'values'
+           = '{"welcome_text": "Hello, mobile", "max_items": 20, "new_ui": false, "theme": {"color": "blue"}}',
+         'a function that fails is a miss, and everything else comes back';
+  perform test.act_as('postgres');
+
+  create or replace function public.remote_config_user_groups(p_user_id text) returns text[]
+    language sql stable as $f$ select array['branch:9'] $f$;
+  assert public.remote_config_rule_matches('{"group": {"in": ["branch:9"]}}', '{}'), 'everyone signed in is in it';
+  perform test.jwt('{"role": "anon"}');
+  assert not public.remote_config_rule_matches('{"group": {"in": ["branch:9"]}}', '{"sub": "user_2abc"}'),
+         'signed out, whatever the function returns';
+
+  create or replace function public.remote_config_user_groups(p_user_id text) returns text[]
+    language sql stable as $f$ select null::text[] $f$;
+  perform test.jwt('{"sub": "user_2abc"}');
+  assert not public.remote_config_rule_matches('{"group": {"in": ["branch:9"]}}', '{}'), 'null is no groups';
+end
+$$;
+rollback;
+
 \echo '== rollout: a stable bucket from the id, the same users when percent grows, other users for another salt'
 do $$
 declare
@@ -902,6 +981,7 @@ begin
     {"locale": {"in": ["pt-BR", "en"]}}, {"country": {"in": ["BR"]}},
     {"user": {"in": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"]}},
     {"user_list": "beta_testers"}, {"signed_in": true}, {"signed_in": false},
+    {"group": {"in": ["branch:9", "plan:pro"]}}, {"group": {"in": []}},
     {"time": {"after": "2026-12-24T00:00:00Z"}}, {"time": {"before": "2027-01-02T00:00:00+02:00"}},
     {"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}},
     {"rollout": {"salt": "new_ui", "percent": 10}}, {"rollout": {"salt": "x", "percent": 0}},
@@ -938,6 +1018,7 @@ begin
     {"country": {"in": [1]}}, {"country": {"in": "BR"}}, {"country": "BR"},
     {"user": {"in": ["not-a-uuid"]}}, {"user": {"in": [1]}}, {"user": {"in": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}},
     {"user_list": 1}, {"user_list": null}, {"user_list": ["beta_testers"]},
+    {"group": "x"}, {"group": ["x"]}, {"group": {"in": "x"}}, {"group": {"in": ["x", 1]}}, {"group": {"in": ["x"], "y": 1}},
     {"signed_in": "true"}, {"signed_in": 1}, {"signed_in": null},
     {"time": {}}, {"time": "2026-12-24T00:00:00Z"}, {"time": {"at": "2026-12-24T00:00:00Z"}},
     {"time": {"after": "2026-12-24T00:00:00Z", "x": 1}}, {"time": {"after": "2026-12-24"}},
@@ -2057,6 +2138,7 @@ begin
     perform test.expect_error($q$select public.remote_config_prune_history()$q$, '42501');
     perform test.expect_error($q$select public.remote_config_record_history()$q$, '42501');
     perform test.expect_error($q$select public.remote_config_user_id()$q$, '42501');
+    perform test.expect_error($q$select public.remote_config_user_groups('user_2abc')$q$, '42501');
     perform test.expect_error($q$select public.remote_config_rule_valid('{}')$q$, '42501');
     perform test.expect_error($q$select public.remote_config_parse_version('1')$q$, '42501');
     perform test.expect_error($q$select public.remote_config_parse_time('2000-01-01T00:00:00Z')$q$, '42501');
@@ -2124,6 +2206,7 @@ begin
   -- grants of an older project or without.
   perform test.expect_error($q$select public.remote_config_rule_matches('{}', '{}')$q$, '42501');
   perform test.expect_error($q$select public.remote_config_user_id()$q$, '42501');
+  perform test.expect_error($q$select public.remote_config_user_groups('user_2abc')$q$, '42501');
   perform test.expect_error($q$select public.remote_config_record_history()$q$, '42501');
   perform test.expect_error($q$select public.remote_config_notify_changed()$q$, '42501');
   perform test.act_as('postgres');
@@ -2169,6 +2252,8 @@ declare
 begin
   assert test.footprint() = current_setting('test.footprint')::jsonb,
          'the rows, history, privileges, triggers and the answer of fetch are as they were';
+  assert public.remote_config_user_groups('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa') = array['role:Manager', 'branch:9'],
+         'the app''s groups function is still there';
   assert not exists (select from pg_constraint where conname = 'remote_config_exposures_parameter_key_value_unit_seen_on_key'),
          'the key on the value itself is gone';
   assert (select count(*) from pg_index where indrelid = 'public.remote_config_exposures'::regclass and indisunique) = 2

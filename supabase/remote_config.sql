@@ -76,6 +76,9 @@
 --                                          remote_config_user_lists
 --                                          (both hold uuids: a user whose id is not one,
 --                                          from a third-party provider, is in no list)
+--   {"group": {"in": ["branch:9", ...]}}   the signed-in user is in one of these groups, as
+--                                          remote_config_user_groups says (see below), case
+--                                          ignored
 --   {"signed_in": true}                    someone is signed in, an anonymous sign-in
 --                                          included (false: nobody is)
 --   {"time": {"after": "2026-12-24T00:00:00Z", "before": "2027-01-02T00:00:00Z"}}
@@ -104,6 +107,19 @@
 -- (the JWT's sub, whatever its shape), else the context's "install_id" string;
 -- with neither the rule is false, even at 100.
 --
+-- Groups: remote_config_user_groups(p_user_id) returns the groups of a user,
+-- from the app's own tables. It is the one function here that is the app's to
+-- replace. This script creates one that returns no groups when it is missing,
+-- and never overwrites it. It takes the JWT's sub, whatever its shape, and it
+-- runs with the rights of the owner of remote_config_fetch. An error in it is
+-- a warning in the log and a rule that does not match, not a failed fetch; a
+-- statement timeout does fail it, so index what the function filters by:
+--   create or replace function public.remote_config_user_groups(p_user_id text)
+--   returns text[] language sql stable set search_path = ''
+--   as $$ select coalesce(array_agg('branch:' || m.branch_id), '{}')
+--           from public.members m where m.user_id::text = p_user_id $$;
+--   create index on public.members ((user_id::text));
+--
 -- Experiments: slices of one salt that do not overlap put no one in two
 -- groups. An experiment is a parameter with experiment set to true, and one
 -- condition per variant, each with its value:
@@ -123,8 +139,8 @@
 -- 'remote_config_prune_exposures'; elsewhere call it yourself.
 --
 -- Who says what: platform, app_version and locale come from the context, which
--- is whatever the client sends, so a user can fake them. user, user_list and
--- signed_in read the JWT of the request (its sub), never the context, and
+-- is whatever the client sends, so a user can fake them. user, user_list, group
+-- and signed_in read the JWT of the request (its sub), never the context, and
 -- time reads the database clock. A rollout reads the JWT for a signed-in
 -- user, and the context's install_id for everyone else, so a signed-out
 -- client can choose its own bucket. An "in" list holds strings only, and a
@@ -425,7 +441,7 @@ begin
     return jsonb_typeof(v_arg) = 'string';
   elsif v_op = 'signed_in' then
     return jsonb_typeof(v_arg) = 'boolean';
-  elsif v_op not in ('platform', 'app_version', 'locale', 'country', 'user', 'time', 'rollout')
+  elsif v_op not in ('platform', 'app_version', 'locale', 'country', 'user', 'group', 'time', 'rollout')
         or jsonb_typeof(v_arg) is distinct from 'object' then
     return false;
   end if;
@@ -486,6 +502,21 @@ begin
 exception when others then
   return null;
 end;
+$$;
+
+-- The groups of a user, for the "group" rules: the app replaces it (see the
+-- header). Created only when missing, so running this again keeps the app's.
+do $$
+begin
+  if to_regprocedure('public.remote_config_user_groups(text)') is null then
+    create function public.remote_config_user_groups(p_user_id text)
+    returns text[]
+    language sql
+    stable
+    set search_path = ''
+    as $fn$ select '{}'::text[] $fn$;
+  end if;
+end
 $$;
 
 -- Fails closed: a rule that remote_config_rule_valid refuses, or a context
@@ -560,6 +591,18 @@ begin
                       where list = v_arg #>> '{}'
                         and user_id = case when v_text ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
                                            then v_text::uuid end);
+    when 'group' then
+      v_text := public.remote_config_user_id();
+      if v_text is null then
+        return false;
+      end if;
+      -- The app's code: an error in it must not fail the fetch.
+      begin
+        v_have := array(select lower(g) from unnest(public.remote_config_user_groups(v_text)) g);
+      exception when others then
+        raise warning 'remote_config_user_groups failed: %', sqlerrm;
+        return false;
+      end;
     when 'signed_in' then
       return (public.remote_config_user_id() is not null) = (v_arg = 'true');
     when 'time' then
@@ -915,6 +958,7 @@ revoke all on function
   public.remote_config_parse_time(text),
   public.remote_config_rule_valid(jsonb, integer),
   public.remote_config_user_id(),
+  public.remote_config_user_groups(text),
   public.remote_config_rule_matches(jsonb, jsonb, integer),
   public.remote_config_fetch(jsonb),
   public.remote_config_log_exposures(jsonb, text),
@@ -927,7 +971,7 @@ revoke all on function
 -- service_role by name: it has none after the revoke. It needs the rule
 -- check's functions: the check runs with the privileges of whoever writes a
 -- condition. It needs no other function that only the database calls (the
--- rule evaluation, the user id, the trigger function).
+-- rule evaluation, the user id and groups, the trigger function).
 grant execute on function
   public.remote_config_parse_version(text),
   public.remote_config_parse_time(text),
