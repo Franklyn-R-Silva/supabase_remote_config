@@ -100,6 +100,9 @@ cannot edit the version or the history by hand.
 ## What is not recorded
 
 - **`truncate`.** Use `delete` instead.
+- **[`remote_config_user_groups`](rules.md#groups).** It is a function, not a
+  row: a rollback leaves it as it is. After renaming a group in it, a rollback
+  brings back rules with the old name, and they match nobody.
 - **The rows that were there before the history was installed,** on a project
   that already had config. Version 0 is what they were then.
 - **A table you add yourself,** unless you record it. Once it exists and has a
